@@ -164,7 +164,12 @@ export class RendererManager {
 			}
 
 			const exportFps = fps ?? activeProject.settings.fps;
-			const canvasSize = activeProject.settings.canvasSize;
+			// H.264/VP9 encoders require even dimensions (4:2:0 chroma subsampling).
+			const toEven = (value: number) => Math.max(2, Math.round(value / 2) * 2);
+			const canvasSize = {
+				width: toEven(activeProject.settings.canvasSize.width),
+				height: toEven(activeProject.settings.canvasSize.height),
+			};
 
 			let audioBuffer: AudioBuffer | null = null;
 			if (includeAudio) {
