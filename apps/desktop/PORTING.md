@@ -1,138 +1,208 @@
 # Porting the web editor to the desktop app
 
 Source of truth: `origin/fix/even-export-dimensions` (`origin/deploy` plus the
-even-export-dimensions fix and animated image playback). This file inventories
-`apps/web/src` on that branch and tracks what the GPUI app in `apps/desktop`
-does today. Tick an item only when it works in the desktop app and is covered by
-a test or a recorded manual run.
+even-export-dimensions fix `50bc02b7` and animated image playback `2b3bb21c`).
+This file inventories `apps/web/src` on that branch and tracks what the GPUI
+app in `apps/desktop` does.
 
-Legend: `[x]` done and verified · `[ ]` not done · `[~]` partly done (see note) ·
+Legend: `[x]` done and verified · `[~]` partly done (see note) · `[ ]` not done ·
 `[-]` deliberately not ported (reason given).
+
+"Verified" means a unit/integration test (`cargo test --workspace`) or a recorded
+run of the real app (Xorg dummy display, driven with `xdotool` or over MCP;
+see "How it was verified" at the end).
 
 ## Architecture
 
-| Web (`apps/web/src`, `rust/`)                 | Desktop                                     |
-| --------------------------------------------- | ------------------------------------------- |
-| `rust/crates/{time,gpu,effects,masks,compositor,bridge}` | `crates/` (same code, reused directly)      |
-| `timeline/`, `project/`, `animation/`, `commands/`, `ripple/`, `retime/`, `subtitles/`, ... | `crates/editor` (model + edit operations, no GPU) |
-| `media/`, mediabunny, WebCodecs               | `crates/media` (FFmpeg libraries via FFI)   |
-| `services/renderer/`, `core/managers/renderer-manager.ts`, audio manager | `crates/engine` (scene → frame descriptor, CPU rasterising, wgpu compositor, audio mix, export) |
-| React panels                                  | `apps/desktop` (GPUI)                       |
+| Web (`apps/web/src`, `rust/`) | Desktop |
+| --- | --- |
+| `rust/crates/{time,gpu,effects,masks,compositor,bridge}` | `crates/` — the same code, reused directly (small desktop changes noted below) |
+| `timeline/`, `project/`, `animation/`, `commands/`, `ripple/`, `retime/`, `subtitles/`, `params/` | `crates/editor` — model (same JSON as `TProject`) and edit operations, no GPU |
+| Canvas 2D: `text/`, `graphics/`, `masks/`, `stickers/`, `gradients/` | `crates/raster` — tiny-skia, rustybuzz, resvg |
+| `media/`, mediabunny, WebCodecs | `crates/media` — FFmpeg libraries (built by `setup/setup.ts`, the CI recipe), `image` for GIF/WebP/PNG |
+| `services/renderer/`, `renderer-manager.ts`, audio manager | `crates/engine` — scene → frame descriptor, GPU compositor, readback, mixer, export |
+| React panels | `apps/desktop` — GPUI |
 
 ## Inventory
 
-### Project & storage (`project/`, `services/storage/`, `core/managers/project-manager.ts`, `save-manager.ts`)
-- [ ] Create a project (name, canvas size preset/custom, fps, background)
-- [ ] Save project to disk (JSON, same shape as the web `TProject`)
-- [ ] Open project from disk
-- [ ] Autosave / dirty indicator
-- [ ] Recent projects list
-- [ ] Rename project
-- [ ] Project settings: canvas size presets (1920x1080, 1080x1920, 1080x1080, 1440x1080) and custom
-- [ ] Project settings: fps presets (24/25/30/60/120)
-- [-] Storage migrations v0→v20 (IndexedDB/OPFS specific; desktop starts at the current schema)
-- [ ] Scenes (create / rename / delete / switch) and bookmarks
+### Project & storage (`project/`, `services/storage/`, `project-manager.ts`, `save-manager.ts`)
+- [x] Create a project (header **New**, canvas/fps/background in project settings)
+- [x] Save to disk as JSON in the web `TProject` shape plus the media list; media inside the project folder is stored relative (`storage.rs` test)
+- [x] Open from disk (**Open…**, **Recent**, or `opencut-desktop file.opencut`); verified by reopening an autosaved project
+- [x] Autosave (2s after each change) and a dirty marker in the header
+- [x] Recent projects menu
+- [x] Rename project (header field)
+- [x] Canvas presets 1920×1080, 1080×1920, 1080×1080, 1440×1080 and custom size
+- [x] FPS presets 24/25/30/60/120
+- [-] Storage migrations v0→v20 — IndexedDB/OPFS specific; desktop files start at the current schema
+- [x] Scenes: create, switch, rename, delete (main scene protected)
+- [x] Bookmarks: toggle at playhead (B / ⚑), shown on the ruler, snap targets
 
-### Media library (`media/`, `core/managers/media-manager.ts`)
-- [ ] Import video
-- [ ] Import audio
-- [ ] Import still images (PNG, JPEG, WebP, ...)
-- [ ] Import animated GIF / WebP / PNG (APNG); format sniffed from magic bytes
-- [ ] Probe duration, dimensions, fps, audio presence
-- [ ] Thumbnails
-- [ ] Remove media asset (and its elements)
-- [ ] Drag from library onto the timeline / add at playhead
-- [ ] Audio waveforms on the timeline
-- [-] Paste media from the system clipboard (`use-paste-media.ts`) — browser-only API; file import covers it
+### Media library (`media/`, `media-manager.ts`)
+- [x] Import video (H.264, MPEG-4, … whatever the FFmpeg build decodes)
+- [x] Import audio (incl. mono WAV with unspecified channel layout)
+- [x] Import still images (PNG, JPEG, WebP, BMP)
+- [x] Import animated GIF / WebP / PNG (APNG), sniffed from magic bytes (test uses a `.bin` file)
+- [x] Probe duration, size, fps, audio presence, animation
+- [x] Thumbnails
+- [x] Remove media (and its elements)
+- [x] Add to timeline: + button, double-click, or drag onto a track
+- [x] Drag and drop files from the OS onto the window
+- [x] Waveforms on audio clips
+- [-] Paste media from the system clipboard — browser API; file import and drag-and-drop cover it
 
 ### Timeline (`timeline/`, `commands/timeline/`, `ripple/`, `selection/`, `clipboard/`)
-- [ ] Tracks: main video track, overlay tracks (video/text/graphic/effect), audio tracks
-- [ ] Track mute / hide
-- [ ] Element placement rules (track compatibility, auto-create track)
-- [ ] Drag elements (move in time and between tracks, group move)
-- [ ] Trim (left / right edge resize)
-- [ ] Split at playhead, split-left, split-right
-- [ ] Ripple editing toggle (delete/move closes gaps)
-- [ ] Snapping (element edges, playhead, bookmarks) with toggle
-- [ ] Zoom (ctrl+wheel, slider) and horizontal scroll
-- [ ] Selection: click, shift/ctrl-click, box select, select all, deselect
-- [ ] Copy / paste at playhead, duplicate
-- [ ] Delete selected
-- [ ] Undo / redo (command history)
-- [ ] Ruler with timecode, playhead scrubbing
-- [ ] Bookmarks (toggle at playhead)
-- [ ] Mute / hide selected elements
-- [ ] Extract / recover source audio (`toggle-source-audio`)
-- [ ] Keyframe display on elements
+- [x] Tracks: main, overlays (video/text/graphic/effect), audio; placement rules and auto-created tracks
+- [x] Track mute / hide
+- [x] Drag elements in time and between tracks, group move, new track when dropped between tracks or on an incompatible one
+- [x] Trim both edges (limited by source and neighbours)
+- [x] Split, split-left, split-right (selection or everything under the playhead)
+- [x] Ripple editing (delete, trim, move, split-left close gaps)
+- [x] Snapping to edges, playhead and bookmarks, with indicator and toggle
+- [x] Zoom (Ctrl+wheel around the cursor, buttons, Fit) and scrolling
+- [x] Selection: click, shift/ctrl-click, box select, select all, deselect
+- [x] Copy / paste at playhead, duplicate
+- [x] Delete
+- [x] Undo / redo of every edit (snapshot history; drags record one step)
+- [x] Ruler with timecode, scrubbing
+- [x] Mute / hide selected elements
+- [x] Extract / recover source audio
+- [~] Keyframes on the timeline: shown on selected clips, click to select and seek, Delete removes; dragging keyframes to retime and the graph editor aren't ported
 
 ### Keyboard shortcuts (`actions/definitions.ts`)
-- [ ] space/k play-pause, j/l seek ±1s, left/right frame step, shift+left/right ±5s
-- [ ] home/enter go to start, end go to end
-- [ ] s split, q split-left, w split-right
-- [ ] backspace/delete delete, ctrl+c copy, ctrl+v paste, ctrl+d duplicate
-- [ ] ctrl+a select all, escape cancel/deselect, n toggle snapping
-- [ ] ctrl+z undo, ctrl+shift+z / ctrl+y redo
+- [x] space/k, j/l, ←/→, shift+←/→, home/enter, end
+- [x] s, q, w
+- [x] backspace/delete, ctrl+c, ctrl+v, ctrl+d
+- [x] ctrl+a, escape, n
+- [x] ctrl+z, ctrl+shift+z / ctrl+y
+- [x] Desktop extras: ctrl+s / ctrl+shift+s / ctrl+o / ctrl+n / ctrl+i / ctrl+e, b (bookmark), ctrl+= / ctrl+-
+- [-] Rebinding shortcuts (`keybindings-store.ts`) — fixed bindings, listed in **Shortcuts**
 
-### Preview & playback (`preview/`, `core/managers/playback-manager.ts`, `audio-manager.ts`)
-- [ ] Render the composed frame at the playhead
-- [ ] Play / pause at project fps
-- [ ] Audio playback mixed from all audio sources, in sync with video
-- [ ] Seek / scrub
-- [ ] Transform handles on canvas (move / scale / rotate)
-- [ ] Guides overlay (grid, platform safe areas)
-- [ ] Text edit overlay
+### Preview & playback (`preview/`, `playback-manager.ts`, `audio-manager.ts`)
+- [x] Composed frame at the playhead, rendered on a background GPU thread
+- [x] Play / pause at the project fps
+- [x] Audio mixed from all sources; the audio clock drives the playhead, so picture follows sound (verified: 3.04s of wall time → playhead 3.067s, showing the frame stamped 3.067; captured output is real-time and matches the edit)
+- [x] Seek / scrub
+- [x] Transform handles: move (snaps to centre lines), corner scale, rotate (shift snaps 15°), click to select the topmost element
+- [~] Guides: rule-of-thirds grid; platform safe-area overlays (`guides/definitions/platforms.tsx`, TikTok layout) not ported
+- [~] Text editing on canvas (`text-edit-overlay.tsx`) — edit text in the properties panel instead (`\n` for new lines)
 
-### Inspector (`components/editor/panels/properties/`, `rendering/components/`, ...)
-- [ ] Transform: position, scale, rotation
-- [ ] Opacity
-- [ ] Blend modes (all 17)
-- [ ] Effects on elements (add / remove / toggle / params): Gaussian blur
-- [ ] Masks: rectangle, ellipse, diamond, heart, star, split, cinematic bars, text, custom path; feather, invert, stroke
-- [ ] Keyframe animation: toggle keyframe per property, interpolation (linear / hold / bezier), playback of animated values
-- [ ] Speed / retime (rate presets, maintain pitch)
-- [ ] Audio: volume, mute
-- [ ] Text properties (content, font, size, colour, alignment, weight, style, decoration, letter spacing, line height, background box)
-- [ ] Graphic params (fill, stroke, corner radius, sides, points, ...)
+### Properties panel (`components/editor/panels/properties/`)
+- [x] Transform: position, scale (locked or per axis), rotation, flip, reset
+- [x] Opacity
+- [x] All 17 blend modes (render test for multiply/normal)
+- [x] Effects on elements: add, toggle, remove, params (Gaussian blur)
+- [x] Masks: all nine types (split, cinematic bars, rectangle, ellipse, heart, diamond, star, text, custom path) with feather, invert, stroke; params from the definitions (custom path points are created by the definition's defaults; on-canvas point editing isn't ported)
+- [x] Keyframes: diamond per property adds/removes a key at the playhead, editing an animated property keys it, easing (linear/hold/bezier) per key, clear per property; animated values play back and export
+- [x] Speed: presets, custom rate, maintain pitch (overlap-add time stretch)
+- [x] Audio: volume in dB (keyframable), mute
+- [x] Text: content, font, size, colour (keyframable), alignment, bold/italic/underline/strike, letter spacing, line height, background box (colour and paddings/offsets/radius keyframable)
+- [x] Graphic params: fill, stroke (alignment), corner radius, sides, points, …
+- [x] Adjustment layer params
 
-### Content (`text/`, `stickers/`, `graphics/`, `effects/`, `background/`, `fonts/`)
-- [ ] Text elements with layout (wrapping, alignment, background box)
-- [ ] Fonts: system fonts
-- [-] Google Fonts download (`fonts/google-fonts.ts`) — needs network + API; system fonts only for now
-- [ ] Stickers: shapes provider
-- [ ] Stickers: flags provider
-- [-] Stickers: logos/icon providers that fetch from Iconify at runtime — network service
-- [ ] Graphics: rectangle, ellipse, polygon, star (fill + stroke)
-- [ ] Adjustment layers (effect elements on an effect track)
-- [ ] Background: solid colour
-- [ ] Background: blur (blurred cover copy of the main track)
-- [ ] Background: gradients (`gradients/`)
+### Content (`text/`, `stickers/`, `graphics/`, `effects/`, `background/`, `fonts/`, `gradients/`)
+- [x] Text layout and rendering like the canvas (size relative to canvas height, line height, letter spacing, decorations, background box)
+- [x] System fonts with fallbacks (Arial → Liberation Sans/DejaVu, …)
+- [-] Google Fonts download — network service; system fonts only
+- [x] Shapes (rectangle, ellipse, polygon, star) with stroke alignment
+- [x] Country flag stickers (the web's SVGs, rendered with resvg) with search
+- [-] Logo/icon stickers fetched from Iconify at runtime — network service
+- [x] Adjustment layers (effect elements)
+- [x] Background: solid colour, CSS gradients and the Pattern Craft presets, blur of the main track
 
 ### Subtitles / captions (`subtitles/`, `transcription/`)
-- [ ] Import .srt
-- [ ] Import .ass / .ssa (styles → text element properties)
-- [ ] Insert captions as text elements on a new track
-- [-] Speech-to-text transcription (in-browser Whisper) — out of scope for this port
+- [x] Import .srt
+- [x] Import .ass / .ssa with styles (fonts, colours, alignment, margins, background boxes)
+- [x] Captions become text elements on a new top track
+- [-] Speech-to-text transcription (in-browser Whisper) — out of scope
 
-### Export (`export/`, `services/renderer/scene-exporter.ts`, `renderer-manager.ts`)
-- [ ] MP4 (H.264 + AAC)
-- [ ] WebM
-- [ ] Quality presets (low / medium / high / very high)
-- [ ] Include audio toggle
-- [ ] Progress reporting
-- [ ] Cancel
-- [ ] Canvas size rounded to even dimensions (`50bc02b7`)
+### Export (`export/`, `scene-exporter.ts`, `renderer-manager.ts`)
+- [x] MP4: H.264 (OpenH264) + AAC — ffprobe: `h264 720x406 30/1`, `aac`
+- [x] WebM: AV1 (rav1e) + Opus — ffprobe: `av1`, `opus` (test)
+- [x] Quality presets low / medium / high / very high
+- [x] Include-audio toggle
+- [x] Progress bar
+- [x] Cancel (the partial file is removed; test)
+- [x] Even dimensions: 720×405 exports at 720×406, like `50bc02b7` (test + manual run)
 
 ### Animated images (`2b3bb21c`)
-- [ ] Decode all frames of GIF / animated WebP / APNG with delays (≤10ms → 100ms)
-- [ ] Frame for (trimStart + clip-local time) mod loop length, looping for the whole clip
-- [ ] Same in preview and export
+- [x] Decode all frames of GIF / WebP / APNG with their delays; ≤10ms → 100ms
+- [x] Frame for (trimStart + clip-local time) mod loop length, looping for the whole clip (tests: loop, trimStart offset)
+- [x] Same in preview and export (export frames at 0.5/1.2/1.6/2.8/4.6s show GIF frames 0,1,0,1,0)
+
+### Added on request (not in the web editor)
+- [x] **Transitions** between adjacent clips on a track: cross-dissolve, dip to black, wipe left/right, slide left/right; centred on the cut, with audio crossfade; Transitions tab, properties section, timeline markers; dropped when the clips separate (render test for every kind, mixer test)
+- [x] **Connect to Claude Code** (Settings tab): starts an MCP server inside the app (streamable HTTP on 127.0.0.1, bearer token in `mcp.json` with mode 600, browser `Origin` requests refused) and runs `claude mcp add --scope user --transport http opencut … --header "Authorization: Bearer …"`. 19 tools: project summary, import, add media/text, update element, keyframes, trim, split, delete, transitions, settings, seek/play/pause, undo/redo, save, render a frame as an image, export (optionally waiting) and export status. Verified with a stand-in `claude` on PATH (records the exact command) and by building, rendering and exporting a project over HTTP.
+- [x] **Performance**: see below.
 
 ### Not ported (web-only)
-- [-] Auth, blog, changelog, landing, roadmap, sponsors, feedback, sitemap (`app/`, `auth/`, `blog/`, ...)
+- [-] Auth, blog, changelog, landing, roadmap, sponsors, feedback, sitemap
 - [-] Mobile gate, onboarding dialog, storage persistence dialog
 - [-] Sound library search (`sounds/`, `app/api/sounds`) — server API with a Freesound key
-- [-] Transitions tab — "coming soon" in the web editor too
+- [-] Diagnostics overlay (`diagnostics/`)
+
+## Performance
+
+`cargo run --release -p opencut-engine --example bench -- clip.mp4 anim.gif`
+(1280×720 H.264 clip, GIF overlay, text). Measured on the development VM, which
+has no GPU: Vulkan is lavapipe on 4 CPU cores, so "GPU" work competes with
+decoding and encoding for the same cores.
+
+| | before | after | |
+| --- | --- | --- | --- |
+| Preview render 960×540 | 27.6 ms | 7.5 ms | 3.7× |
+| Full render 1920×1080 | 64.7 ms | 14.9 ms | 4.3× |
+| Scrubbing (back and forth) | 11.1 ms | 6.1 ms | 1.8× |
+| Export 1080p MP4 | 11.3 fps | 48.5 fps | 4.3× |
+| H.264 encode alone (`encode_bench`) | 34.3 ms | 12.4 ms | 2.8× |
+
+The 10× target was not reached on this machine. What's left is mostly the
+composite itself running on the CPU through lavapipe (one full-frame pass for
+the video layer plus the 8 MB readback) and H.264 encoding sharing the same
+four cores; on a machine with a real GPU the composite takes about a
+millisecond. Not measured on real GPU hardware.
+
+## Desktop changes to the shared crates
+
+- `gpu`: no wgpu debug/validation flags on native builds — the Vulkan loader
+  crashes naming objects when two devices exist at once (preview + export).
+- `compositor`: re-exports `EffectUniformValueDescriptor`; `LayerDescriptor`
+  gains `opaque`; fast path for plain layers, occlusion culling, rotation
+  cos/sin passed as uniforms.
+- `time`: package renamed `opencut-time` (clashed with crates.io `time`).
 
 ## Blockers and workarounds
 
-(Recorded as they come up.)
+- **FFmpeg prebuilt link 404s.** The BtbN autobuild pinned in
+  `crates/media/setup/ffmpeg.json` has expired and the fork has no release from
+  `media-deps.yml` yet. Workaround: `bun run crates/media/setup/setup.ts
+  --from-source` (the CI recipe). To fix properly: run the *Media dependencies*
+  workflow and `pin.ts` the release.
+- **No H.264 / VP9 / AV1 encoder in the LGPL FFmpeg build** (`--disable-autodetect`,
+  no external libraries). Exports encode H.264 with OpenH264 (BSD, built from
+  source by the `openh264` crate) and AV1 with rav1e (pure Rust); FFmpeg muxes
+  and encodes AAC/Opus. WebM therefore uses AV1 rather than VP9.
+- **FFmpeg location.** `setup.ts` now links `.cache/media/host` to the build for
+  the current machine; `.cargo/config.toml` points `FFMPEG_DIR` there. Binaries
+  get an rpath to it at build time; shipping needs the libraries bundled (not
+  done).
+- **No xdg-desktop-portal ⇒ no file picker** on some Linux setups: the app falls
+  back to a typed-path dialog (`OPENCUT_NO_FILE_PICKER=1` forces it).
+- **GPUI on a display without a window manager** only redraws on input events;
+  normal desktops are unaffected.
+- **No audio device** (e.g. headless): playback runs on a timer clock and is
+  silent. `OPENCUT_AUDIO_CAPTURE=<file>` writes what playback plays (raw f32
+  stereo, 48 kHz), which is how sync was verified here.
+
+## How it was verified
+
+- `cargo build --workspace`, `cargo clippy --workspace --all-targets -- -D
+  warnings`, `cargo test --workspace` (167 tests) pass.
+- The app was run on an Xorg dummy display (lavapipe Vulkan) and driven with
+  `xdotool`: import clip.mp4 (H.264 + AAC), spinner.gif (animated), still.png
+  and music.wav → add to the timeline → scale/move the GIF in the inspector
+  and with preview handles → drag the music clip, trim the video → split with
+  S, undo/redo → play 3s with audio (captured, real-time, matches the edit)
+  → canvas 720×405 → Export → `ffprobe`: `h264,720,406,30/1,270` + `aac`; GIF
+  counter in the exported frames loops 0,1,0,1,0.
+- Repeated over MCP after the performance changes with the same result.
