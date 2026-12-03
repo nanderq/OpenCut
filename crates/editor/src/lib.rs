@@ -5,6 +5,7 @@ pub mod animation;
 pub mod color;
 pub mod history;
 pub mod model;
+pub mod params;
 pub mod retime;
 pub mod subtitles;
 pub mod timeline;
