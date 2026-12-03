@@ -5,6 +5,7 @@
 //!
 //! Every function returns a premultiplied RGBA `tiny_skia::Pixmap`.
 
+pub mod gradients;
 pub mod graphics;
 pub mod masks;
 pub mod stickers;

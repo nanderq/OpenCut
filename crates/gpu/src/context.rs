@@ -213,14 +213,14 @@ impl GpuContext {
     #[cfg(not(all(feature = "wasm", target_arch = "wasm32")))]
     async fn acquire_device()
     -> Result<(wgpu::Instance, wgpu::Adapter, wgpu::Device, wgpu::Queue), GpuError> {
-        let instance = wgpu::util::new_instance_with_webgpu_detection(
-            wgpu::InstanceDescriptor::new_without_display_handle(),
-        )
-        .await;
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        // No debug labels: the Vulkan loader crashes naming objects when
+        // several devices exist at once (the desktop preview and an export).
+        descriptor.flags.remove(wgpu::InstanceFlags::DEBUG | wgpu::InstanceFlags::VALIDATION);
+        let instance = wgpu::util::new_instance_with_webgpu_detection(descriptor).await;
 
-        match Self::try_request_device(&instance, None).await {
-            Ok((adapter, device, queue)) => return Ok((instance, adapter, device, queue)),
-            Err(_) => {}
+        if let Ok((adapter, device, queue)) = Self::try_request_device(&instance, None).await {
+            return Ok((instance, adapter, device, queue));
         }
 
         Self::try_gl_fallback().await
