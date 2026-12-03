@@ -143,7 +143,12 @@ pub trait ActiveTheme {
 
 impl ActiveTheme for Window {
     fn theme(&self) -> &Theme {
-        Theme::for_appearance(self.appearance())
+        // Editors read best dark; OPENCUT_THEME=system follows the OS.
+        match std::env::var("OPENCUT_THEME").as_deref() {
+            Ok("system") => Theme::for_appearance(self.appearance()),
+            Ok("light") => Theme::for_appearance(WindowAppearance::Light),
+            _ => Theme::for_appearance(WindowAppearance::Dark),
+        }
     }
 }
 

@@ -11,3 +11,16 @@ path = "src/main.rs"
 
 [dependencies]
 gpui = { workspace = true }
+editor = { workspace = true }
+media = { workspace = true }
+engine = { workspace = true }
+raster = { package = "opencut-raster", path = "../../crates/raster" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+log = { workspace = true }
+image = { workspace = true }
+env_logger = "0.11"
+cpal = "0.16"
+async-channel = "2"
+dirs = "6"
+unicode-segmentation = "1"

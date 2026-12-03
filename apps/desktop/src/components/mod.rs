@@ -1,3 +1,5 @@
+#![allow(dead_code, unused_imports)]
+
 mod badge;
 mod button;
 mod context_menu;
@@ -13,3 +15,4 @@ pub(crate) use context_menu::{
 pub(crate) use label::Label;
 pub(crate) use resizable::{Orientation, ResizablePanelGroup};
 pub(crate) use separator::Separator;
+pub(crate) mod text_input;

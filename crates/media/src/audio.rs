@@ -85,11 +85,14 @@ pub fn decode_audio(path: &Path, sample_rate: u32) -> Result<AudioBuffer> {
                      samples: &mut Vec<f32>|
      -> Result<()> {
         while decoder.receive_frame(&mut frame).is_ok() {
-            let layout = if frame.channel_layout().channels() > 0 {
+            let layout = if frame.channel_layout().channels() > 0 && frame.channel_layout().bits() != 0 {
                 frame.channel_layout()
             } else {
                 ChannelLayout::default(frame.channels() as i32)
             };
+            // Unspecified layouts (e.g. mono WAV) get the default for their
+            // channel count, matching what the resampler was built with.
+            frame.set_channel_layout(layout);
             if resampler.is_none() {
                 *resampler = Some(ffmpeg::software::resampling::Context::get(
                     frame.format(),
@@ -172,5 +175,20 @@ mod tests {
         let buffer = AudioBuffer { sample_rate: 10, samples: vec![0.0, 0.0, 1.0, -1.0] };
         assert_eq!(buffer.sample_at(0.5), [0.5, -0.5]);
         assert_eq!(buffer.sample_at(5.0), [0.0, 0.0]);
+    }
+}
+
+#[cfg(test)]
+mod wav_tests {
+    use super::*;
+    use crate::test_media::clip;
+
+    #[test]
+    fn decodes_mono_wav() {
+        let Some(path) = clip("mono.wav", &["-f", "lavfi", "-i", "sine=frequency=220:duration=1"]) else { return };
+        let buffer = decode_audio(&path, 48_000).unwrap();
+        assert!((buffer.duration() - 1.0).abs() < 0.05, "{}", buffer.duration());
+        // Mono is copied to both channels.
+        assert_eq!(buffer.samples[2000], buffer.samples[2001]);
     }
 }
