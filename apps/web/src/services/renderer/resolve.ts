@@ -34,7 +34,11 @@ import {
 	GraphicNode,
 	type ResolvedGraphicNodeState,
 } from "./nodes/graphic-node";
-import { ImageNode, loadImageSource } from "./nodes/image-node";
+import {
+	ImageNode,
+	getImageFrameAt,
+	loadImageSource,
+} from "./nodes/image-node";
 import { StickerNode, loadStickerSource } from "./nodes/sticker-node";
 import { TextNode, type ResolvedTextNodeState } from "./nodes/text-node";
 import { VideoNode } from "./nodes/video-node";
@@ -249,9 +253,15 @@ async function resolveImageNode({
 		return null;
 	}
 
+	const clipSeconds = mediaTimeToSeconds({
+		time: roundMediaTime({
+			time: node.params.trimStart + visualState.localTime,
+		}),
+	});
+
 	return {
 		...visualState,
-		source: source.source,
+		source: getImageFrameAt(source, clipSeconds),
 		sourceWidth: source.width,
 		sourceHeight: source.height,
 	};
