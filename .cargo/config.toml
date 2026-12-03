@@ -1,0 +1,4 @@
+[env]
+# The FFmpeg build for this machine, put there by
+# `bun run crates/media/setup/setup.ts` (see crates/media/README.md).
+FFMPEG_DIR = { value = ".cache/media/host", relative = true }

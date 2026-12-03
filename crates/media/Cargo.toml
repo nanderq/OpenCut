@@ -9,3 +9,9 @@ license.workspace = true
 name = "media"
 
 [dependencies]
+ffmpeg-next = { version = "8", default-features = false, features = ["codec", "format", "software-resampling", "software-scaling"] }
+image = { workspace = true }
+thiserror = { workspace = true }
+log = { workspace = true }
+openh264 = { version = "0.9", default-features = false, features = ["source"] }
+rav1e = { version = "0.8", default-features = false, features = ["threading"] }

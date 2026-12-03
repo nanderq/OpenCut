@@ -20,6 +20,7 @@ import {
   readdirSync,
   renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
@@ -191,6 +192,15 @@ async function installPrebuilt(prebuilt: Download, staging: string): Promise<str
   return join(staging, readdirSync(staging)[0]);
 }
 
+/// Points `.cache/media/host` at the build for this machine: Cargo reads
+/// FFMPEG_DIR from it (see `.cargo/config.toml`), so the path is the same
+/// on every platform. A junction on Windows, which needs no privileges.
+function linkHost(destination: string) {
+  const link = join(cache, "host");
+  rmSync(link, { recursive: true, force: true });
+  symlinkSync(destination, link, process.platform === "win32" ? "junction" : "dir");
+}
+
 async function main() {
   const host = hostPlatform();
   const target = option("--target") ? parsePlatform(option("--target")!) : host;
@@ -208,6 +218,7 @@ async function main() {
   const marker = join(destination, ".complete");
   if (existsSync(marker) && (await Bun.file(marker).text()).trim() === stamp) {
     console.log(`FFmpeg ${manifest.version} for ${key} is ready in ${destination}`);
+    if (key === keyOf(host)) linkHost(destination);
     return;
   }
 
@@ -224,6 +235,7 @@ async function main() {
   renameSync(built, destination);
   rmSync(staging, { recursive: true, force: true });
   writeFileSync(marker, `${stamp}\n`);
+  if (key === keyOf(host)) linkHost(destination);
   console.log(`FFmpeg ${manifest.version} for ${key} is ready in ${destination}`);
 }
 

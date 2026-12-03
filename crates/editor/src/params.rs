@@ -78,12 +78,15 @@ impl ParamDef {
         }
     }
 
-    /// Clamps and steps a number for this param.
+    /// Clamps a stored number for this param. min/max are in display space
+    /// when a display multiplier is set (`params/index.ts`).
     pub fn coerce_number(&self, value: f64) -> f64 {
         match &self.kind {
-            ParamKind::Number { min, max, .. } => {
-                let value = value.max(*min);
-                max.map_or(value, |max| value.min(max))
+            ParamKind::Number { min, max, display_multiplier, .. } => {
+                let multiplier = display_multiplier.unwrap_or(1.0);
+                let display = (value * multiplier).max(*min);
+                let display = max.map_or(display, |max| display.min(max));
+                display / multiplier
             }
             _ => value,
         }
