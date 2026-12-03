@@ -294,9 +294,25 @@ pub(super) fn project_settings(this: &mut Workspace, window: &mut Window, cx: &m
             this.editor.update(cx, |editor, cx| editor.update_settings("Background", cx, move |s| s.background = Background::Blur { blur_intensity: intensity }))
         })));
     }
+    // One-click connection for Claude Code (MCP).
+    let enabled = crate::mcp::McpSettings::load().enabled && crate::mcp::running_port().is_some();
+    let mut claude = section("Claude Code", window)
+        .child(muted_text("Let Claude Code use this editor over MCP: read the project, import media, edit, render frames and export.", window))
+        .child(
+            div()
+                .flex()
+                .gap(px(4.))
+                .child(primary_button("connect-claude", if enabled { "Reconnect Claude Code" } else { "Connect to Claude Code" }, window).on_click(cx.listener(|this, _, _, cx| this.connect_claude_code(cx))))
+                .when(enabled, |d| d.child(button("disconnect-claude", "Disconnect", window).on_click(cx.listener(|this, _, _, cx| this.disconnect_claude_code(cx))))),
+        );
+    if let Some((message, error)) = this.mcp_message.clone() {
+        let colors = window.theme().colors;
+        claude = claude.child(div().text_xs().text_color(if error { colors.destructive } else { colors.foreground }).child(message));
+    }
     div()
         .flex()
         .flex_col()
+        .child(claude)
         .child(section("Canvas", window).child(presets).child(row("Custom", window).child(div().w(px(70.)).child(width)).child("×").child(div().w(px(70.)).child(height))))
         .child(section("Frame rate", window).child(fps))
         .child(section("Background colour", window).child(swatches).child(hex))

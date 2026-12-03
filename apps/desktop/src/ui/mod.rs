@@ -5,6 +5,7 @@ mod assets;
 mod dialogs;
 mod header;
 mod inspector;
+mod mcp_tools;
 mod preview;
 mod timeline;
 pub(crate) mod widgets;
@@ -124,11 +125,13 @@ pub(crate) fn bind_keys(cx: &mut App) {
     ]);
 }
 
+type MenuAction = Rc<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>;
+
 /// One entry of a popup menu.
 pub(crate) struct MenuEntry {
     pub label: SharedString,
     pub checked: bool,
-    pub action: Rc<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>,
+    pub action: MenuAction,
 }
 
 impl MenuEntry {
@@ -169,6 +172,8 @@ pub(crate) struct Workspace {
     pub timeline: timeline::TimelineState,
     pub preview: preview::PreviewState,
     pub uniform_scale: bool,
+    pub mcp_calls: async_channel::Sender<crate::mcp::ToolCall>,
+    pub mcp_message: Option<(String, bool)>,
 }
 
 impl Workspace {
@@ -176,6 +181,23 @@ impl Workspace {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle);
         let subscriptions = vec![cx.observe(&editor, |_, _, cx| cx.notify())];
+        // Claude Code's tool calls run here, on the UI thread.
+        let (mcp_calls, receiver) = async_channel::unbounded::<crate::mcp::ToolCall>();
+        cx.spawn(async move |this, cx| {
+            while let Ok(call) = receiver.recv().await {
+                if this.update(cx, |this, cx| mcp_tools::handle(this, call, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        let settings = crate::mcp::McpSettings::load();
+        let mut mcp_message = None;
+        if settings.enabled
+            && let Err(error) = crate::mcp::start(&settings, mcp_calls.clone())
+        {
+            mcp_message = Some((format!("Claude Code connection unavailable: {error}"), true));
+        }
         Self {
             editor,
             focus_handle,
@@ -189,6 +211,8 @@ impl Workspace {
             timeline: timeline::TimelineState::default(),
             preview: preview::PreviewState::default(),
             uniform_scale: true,
+            mcp_calls,
+            mcp_message,
         }
     }
 
@@ -406,6 +430,43 @@ impl Workspace {
     /// Takes keyboard focus back from text fields so shortcuts work.
     pub(crate) fn focus_editor(&self, window: &mut Window) {
         window.focus(&self.focus_handle);
+    }
+
+    /// "Connect to Claude Code": starts the MCP server and registers it
+    /// with `claude mcp add`.
+    pub(crate) fn connect_claude_code(&mut self, cx: &mut Context<Self>) {
+        let mut settings = crate::mcp::McpSettings::load();
+        if let Err(error) = crate::mcp::start(&settings, self.mcp_calls.clone()) {
+            self.mcp_message = Some((format!("Couldn't start the MCP server: {error}"), true));
+            cx.notify();
+            return;
+        }
+        settings.enabled = true;
+        settings.save();
+        self.mcp_message = Some(("Connecting…".into(), false));
+        cx.notify();
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { crate::mcp::connect_claude_code(&settings) }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.mcp_message = Some(match result {
+                    Ok(message) => (message, false),
+                    Err(message) => (message, true),
+                });
+                cx.notify();
+            });
+        });
+        task.detach();
+    }
+
+    pub(crate) fn disconnect_claude_code(&mut self, cx: &mut Context<Self>) {
+        let mut settings = crate::mcp::McpSettings::load();
+        settings.enabled = false;
+        settings.save();
+        self.mcp_message = Some(match crate::mcp::disconnect_claude_code() {
+            Ok(()) => ("Disconnected from Claude Code. The server stops when OpenCut quits.".into(), false),
+            Err(error) => (error, true),
+        });
+        cx.notify();
     }
 
     fn with_editor(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Editor, &mut Context<Editor>)) {

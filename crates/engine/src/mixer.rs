@@ -23,6 +23,7 @@ pub fn db_to_linear(db: f64) -> f64 {
 }
 
 struct Voice<'a> {
+    track: &'a editor::Track,
     element: &'a Element,
     buffer: Arc<AudioBuffer>,
     rate: f64,
@@ -50,6 +51,7 @@ fn voices<'a>(project: &'a Project, sources: &AudioSources) -> Vec<Voice<'a>> {
             let Some(buffer) = sources.get(media_id) else { continue };
             let retime = element.retime();
             voices.push(Voice {
+                track,
                 element,
                 buffer,
                 rate: retime::rate(retime),
@@ -68,11 +70,18 @@ fn hann(position: usize, hop: usize) -> f32 {
 }
 
 impl Voice<'_> {
-    /// Stereo sample `clip_sample` output samples after the element start.
-    fn sample(&self, clip_sample: usize, sample_rate: u32) -> [f32; 2] {
+    /// Stereo sample `clip_sample` output samples after the element start
+    /// (negative while a transition brings it in early).
+    fn sample(&self, clip_sample: i64, sample_rate: u32) -> [f32; 2] {
         let source_rate = self.buffer.sample_rate as f64;
         let trim = self.element.trim_start.to_seconds_f64() * source_rate;
         let ratio = source_rate / sample_rate as f64;
+        if clip_sample < 0 {
+            // Material before the trim point, if any.
+            let position = trim + clip_sample as f64 * self.rate * ratio;
+            return if position >= 0.0 { self.buffer.sample_at(position) } else { [0.0, 0.0] };
+        }
+        let clip_sample = clip_sample as usize;
         if !self.maintain_pitch {
             let position = trim + clip_sample as f64 * self.rate * ratio;
             return self.buffer.sample_at(position);
@@ -108,8 +117,13 @@ pub fn mix(project: &Project, sources: &AudioSources, start: MediaTime, sample_r
     for voice in voices(project, sources) {
         let element = voice.element;
         let element_start = element.start_time.to_seconds_f64();
-        let element_end = element.end_time().to_seconds_f64();
-        let first = ((element_start - start_seconds) * sample_rate as f64).ceil().max(0.0) as usize;
+        // Transitions start the incoming clip early and run the outgoing one
+        // late, crossfading the two.
+        let fade_in = voice.track.transitions.iter().find(|t| t.to_id == element.id).and_then(|t| editor::transitions::window(voice.track, t));
+        let fade_out = voice.track.transitions.iter().find(|t| t.from_id == element.id).and_then(|t| editor::transitions::window(voice.track, t));
+        let element_end = fade_out.map_or(element.end_time(), |(_, _, end)| end).to_seconds_f64();
+        let audible_start = fade_in.map_or(element.start_time, |(_, start, _)| start).to_seconds_f64();
+        let first = ((audible_start - start_seconds) * sample_rate as f64).ceil().max(0.0) as usize;
         let last = (((element_end - start_seconds) * sample_rate as f64).ceil().max(0.0) as usize).min(frames);
         if first >= last {
             continue;
@@ -119,16 +133,27 @@ pub fn mix(project: &Project, sources: &AudioSources, start: MediaTime, sample_r
         let mut gain = db_to_linear(base_db) as f32;
         // Clip-local sample index of `first`.
         let clip_offset = ((start_seconds - element_start) * sample_rate as f64).round() as i64;
+        let fade = |window: Option<(MediaTime, MediaTime, MediaTime)>, t: f64| {
+            window.map(|(_, start, end)| ((t - start.to_seconds_f64()) / (end - start).to_seconds_f64().max(1e-9)).clamp(0.0, 1.0) as f32)
+        };
         for frame in first..last {
-            let clip_sample = (clip_offset + frame as i64).max(0) as usize;
+            let clip_sample = clip_offset + frame as i64;
+            let t = start_seconds + frame as f64 / sample_rate as f64;
+            let mut transition_gain = 1.0f32;
+            if let Some(p) = fade(fade_in, t).filter(|_| fade_in.is_some_and(|(_, s, e)| t >= s.to_seconds_f64() && t < e.to_seconds_f64())) {
+                transition_gain *= p;
+            }
+            if let Some(p) = fade(fade_out, t).filter(|_| fade_out.is_some_and(|(_, s, e)| t >= s.to_seconds_f64() && t < e.to_seconds_f64())) {
+                transition_gain *= 1.0 - p;
+            }
             if animated_volume && frame % 64 == first % 64 {
                 let t = MediaTime::from_seconds_f64(start_seconds + frame as f64 / sample_rate as f64).unwrap_or(MediaTime::ZERO);
                 let local = element_local_time(t, element);
                 gain = db_to_linear(animation::resolve_number(element.animations.as_ref(), animation::VOLUME, local, base_db)) as f32;
             }
             let [l, r] = voice.sample(clip_sample, sample_rate);
-            out[frame * 2] += l * gain;
-            out[frame * 2 + 1] += r * gain;
+            out[frame * 2] += l * gain * transition_gain;
+            out[frame * 2 + 1] += r * gain * transition_gain;
         }
     }
     master(out);
@@ -242,5 +267,28 @@ mod tests {
         let mut out = vec![0.0; 4800 * 2];
         mix(&project, &sources, secs(1.5), 48_000, &mut out);
         assert!(out.iter().all(|s| *s == 0.0));
+    }
+
+    #[test]
+    fn transitions_crossfade_audio() {
+        let (mut project, sources) = project_with_tone(1.0, false, 0.0);
+        // Clips with handles: A plays source 0..1.5s (0.5s tail left), B
+        // source 0.5..2s (0.5s before it), meeting at 2.5s.
+        let track = project.tracks().audio[0].id.clone();
+        project.tracks_mut().audio[0].elements[0].duration = secs(1.5);
+        project.tracks_mut().audio[0].elements[0].trim_end = secs(0.5);
+        let first = project.tracks().audio[0].elements[0].clone();
+        let mut second = first.clone();
+        second.id = editor::new_id();
+        second.start_time = secs(2.5);
+        second.trim_start = secs(0.5);
+        second.trim_end = MediaTime::ZERO;
+        project.tracks_mut().audio[0].elements.push(second);
+        editor::transitions::add_transition(project.tracks_mut(), &track, &first.id, editor::TransitionKind::Fade, secs(1.0)).unwrap();
+        let mut out = vec![0.0; 4800 * 2];
+        // At the cut both play at half gain, in phase: peak ~0.5.
+        mix(&project, &sources, secs(2.45), 48_000, &mut out);
+        let peak = out.iter().fold(0.0f32, |p, s| p.max(s.abs()));
+        assert!(peak > 0.42 && peak < 0.55, "peak {peak}");
     }
 }

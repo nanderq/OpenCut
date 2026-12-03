@@ -98,10 +98,6 @@ impl Playback {
         let samples = self.shared.position.load(Ordering::Relaxed);
         MediaTime::from_seconds_f64(samples as f64 / SAMPLE_RATE as f64).unwrap_or(MediaTime::ZERO)
     }
-
-    pub(crate) fn has_device(&self) -> bool {
-        self.shared.has_device.load(Ordering::Relaxed)
-    }
 }
 
 impl Shared {

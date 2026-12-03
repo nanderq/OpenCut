@@ -78,7 +78,7 @@ pub(crate) struct Editor {
     preview_worker: Option<PreviewWorker>,
     preview_generation: u64,
     gesture: Option<(String, Project)>,
-    snapshot: Arc<Project>,
+    pub snapshot: Arc<Project>,
     _tasks: Vec<Task<()>>,
     autosave_task: Option<Task<()>>,
     play_task: Option<Task<()>>,
@@ -213,6 +213,9 @@ impl Editor {
     pub(crate) fn edit(&mut self, label: &str, cx: &mut Context<Self>, f: impl FnOnce(&mut Project) -> bool) -> bool {
         let before = self.project.clone();
         if f(&mut self.project) {
+            for scene in &mut self.project.scenes {
+                editor::transitions::prune_transitions(&mut scene.tracks);
+            }
             match &self.gesture {
                 Some(_) => {}
                 None => self.history.record(label, before),
@@ -473,11 +476,13 @@ impl Editor {
             }
             *project.tracks() != before
         });
-        if retain == RetainSide::Right && ripple && let Some(first) = right.first() {
-            if let Some(element) = self.tracks().element(&first.track_id, &first.element_id) {
-                let start = element.start_time;
-                self.seek(start, cx);
-            }
+        if retain == RetainSide::Right
+            && ripple
+            && let Some(first) = right.first()
+            && let Some(element) = self.tracks().element(&first.track_id, &first.element_id)
+        {
+            let start = element.start_time;
+            self.seek(start, cx);
         }
         if retain != RetainSide::Left {
             self.selection.retain(|r| self.project.tracks().element(&r.track_id, &r.element_id).is_some());
@@ -638,13 +643,6 @@ impl Editor {
         self.edit("Trim", cx, |project| timeline::trim_element(project.tracks_mut(), r, edge, to, fps, ripple));
     }
 
-    pub(crate) fn snap_points(&self, exclude: &BTreeSet<String>) -> Vec<MediaTime> {
-        if !self.snapping {
-            return Vec::new();
-        }
-        timeline::snap_points(self.project.scene(), self.playhead, exclude)
-    }
-
     pub(crate) fn set_zoom(&mut self, zoom: f64, cx: &mut Context<Self>) {
         self.zoom = zoom.clamp(ZOOM_MIN, ZOOM_MAX);
         cx.notify();
@@ -654,7 +652,7 @@ impl Editor {
     // Adding content
     // ---------------------------------------------------------------------
 
-    fn add_element(&mut self, label: &str, element: Element, placement: Placement, cx: &mut Context<Self>) -> Option<ElementRef> {
+    pub(crate) fn add_element(&mut self, label: &str, element: Element, placement: Placement, cx: &mut Context<Self>) -> Option<ElementRef> {
         let id = element.id.clone();
         let mut track_id = None;
         self.edit(label, cx, |project| {
@@ -819,7 +817,9 @@ impl Editor {
                 let _ = this.update(cx, |editor, cx| {
                     editor.importing -= 1;
                     match result {
-                        Ok(info) => editor.add_asset(path.clone(), info, cx),
+                        Ok(info) => {
+                            editor.add_asset(path.clone(), info, cx);
+                        }
                         Err(error) => editor.set_status(format!("Couldn't import {}: {error}", path.display()), true, cx),
                     }
                 });
@@ -828,7 +828,7 @@ impl Editor {
         self._tasks.push(task);
     }
 
-    fn add_asset(&mut self, path: PathBuf, info: media::MediaInfo, cx: &mut Context<Self>) {
+    pub(crate) fn add_asset(&mut self, path: PathBuf, info: media::MediaInfo, cx: &mut Context<Self>) -> String {
         let asset = MediaAsset {
             id: new_id(),
             name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Media".into()),
@@ -846,12 +846,14 @@ impl Editor {
             animated: info.animated,
         };
         let name = asset.name.clone();
+        let id = asset.id.clone();
         self.edit("Import media", cx, |project| {
             project.media.push(asset);
             true
         });
         self.set_status(format!("Imported {name}"), false, cx);
         self.load_media_derivatives(cx);
+        id
     }
 
     pub(crate) fn remove_media(&mut self, media_id: &str, cx: &mut Context<Self>) {
@@ -993,6 +995,27 @@ impl Editor {
             f(element);
             *element != before
         });
+    }
+
+    /// Adds a transition from `r` into the clip right after it.
+    pub(crate) fn add_transition(&mut self, r: &ElementRef, kind: TransitionKind, seconds: f64, cx: &mut Context<Self>) -> Result<(), String> {
+        let mut result = Ok(());
+        self.edit("Add transition", cx, |project| match editor::transitions::add_transition(project.tracks_mut(), &r.track_id, &r.element_id, kind, secs(seconds)) {
+            Ok(_) => true,
+            Err(error) => {
+                result = Err(error);
+                false
+            }
+        });
+        if let Err(error) = &result {
+            self.set_status(error.clone(), true, cx);
+        }
+        result
+    }
+
+    pub(crate) fn remove_transition(&mut self, transition_id: &str, cx: &mut Context<Self>) {
+        let id = transition_id.to_string();
+        self.edit("Remove transition", cx, |project| editor::transitions::remove_transition(project.tracks_mut(), &id));
     }
 
     pub(crate) fn set_speed(&mut self, r: &ElementRef, rate: f64, maintain_pitch: bool, cx: &mut Context<Self>) {

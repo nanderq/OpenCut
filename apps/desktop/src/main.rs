@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use gpui::{App, AppContext, Application, Bounds, SharedString, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 
 mod components;
+mod mcp;
 mod playback;
 mod preview_worker;
 mod state;

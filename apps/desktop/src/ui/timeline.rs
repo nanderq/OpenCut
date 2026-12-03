@@ -63,9 +63,6 @@ impl Geometry {
         let seconds = (f32::from(x - self.content.origin.x) as f64 + self.scroll_x) / self.pps;
         secs(seconds.max(0.0))
     }
-    fn x_of(&self, time: MediaTime) -> f32 {
-        (time.to_seconds_f64() * self.pps - self.scroll_x) as f32
-    }
     /// Ordered track index under `y` (window coordinates), or the index a
     /// new track would take above/below.
     fn track_at(&self, y: Pixels, heights: &[f32]) -> (usize, bool) {
@@ -567,6 +564,25 @@ pub(super) fn render(this: &mut Workspace, window: &mut Window, cx: &mut Context
                         })),
                 );
             rows.push(block.into_any_element());
+        }
+        // Transition markers across cuts.
+        for transition in &track.transitions {
+            let Some((_, start, _)) = editor::transitions::window(track, transition) else { continue };
+            let x = (start.to_seconds_f64() * pps - scroll_x) as f32;
+            let w = (transition.duration.to_seconds_f64() * pps) as f32;
+            rows.push(
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(top + height - 12.))
+                    .w(px(w.max(6.)))
+                    .h(px(10.))
+                    .rounded(px(3.))
+                    .bg(colors.ring.opacity(0.7))
+                    .border_1()
+                    .border_color(colors.foreground.opacity(0.6))
+                    .into_any_element(),
+            );
         }
         top += height + TRACK_GAP;
     }

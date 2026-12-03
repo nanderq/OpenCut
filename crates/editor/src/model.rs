@@ -729,6 +729,59 @@ impl TrackType {
     }
 }
 
+/// How one clip turns into the next (desktop addition; the web editor's
+/// transitions tab is still "coming soon").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransitionKind {
+    /// Cross-dissolve.
+    Fade,
+    DipToBlack,
+    WipeLeft,
+    WipeRight,
+    SlideLeft,
+    SlideRight,
+}
+
+impl TransitionKind {
+    pub const ALL: [TransitionKind; 6] = [Self::Fade, Self::DipToBlack, Self::WipeLeft, Self::WipeRight, Self::SlideLeft, Self::SlideRight];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fade => "Cross-dissolve",
+            Self::DipToBlack => "Dip to black",
+            Self::WipeLeft => "Wipe left",
+            Self::WipeRight => "Wipe right",
+            Self::SlideLeft => "Slide left",
+            Self::SlideRight => "Slide right",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name.trim().to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
+            "fade" | "crossfade" | "cross_dissolve" | "dissolve" => Self::Fade,
+            "dip_to_black" | "dip" => Self::DipToBlack,
+            "wipe_left" | "wipe" => Self::WipeLeft,
+            "wipe_right" => Self::WipeRight,
+            "slide_left" | "slide" => Self::SlideLeft,
+            "slide_right" => Self::SlideRight,
+            _ => return None,
+        })
+    }
+}
+
+/// A transition across the cut between `from_id` (ending) and `to_id`
+/// (starting where it ends) on the same track. It's centred on the cut.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Transition {
+    pub id: String,
+    pub from_id: String,
+    pub to_id: String,
+    pub kind: TransitionKind,
+    pub duration: MediaTime,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Track {
@@ -737,6 +790,8 @@ pub struct Track {
     #[serde(rename = "type")]
     pub track_type: TrackType,
     pub elements: Vec<Element>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transitions: Vec<Transition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub muted: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -750,7 +805,7 @@ impl Track {
             TrackType::Audio => (Some(false), None),
             _ => (None, Some(false)),
         };
-        Self { id: new_id(), name: name.into(), track_type, elements: Vec::new(), muted, hidden }
+        Self { id: new_id(), name: name.into(), track_type, elements: Vec::new(), transitions: Vec::new(), muted, hidden }
     }
 
     pub fn is_muted(&self) -> bool {

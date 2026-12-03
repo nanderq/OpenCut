@@ -130,6 +130,13 @@ pub(crate) fn timecode(time: editor::MediaTime, fps: editor::FrameRate) -> Strin
     if h > 0 { format!("{h}:{m:02}:{s:02}:{frames:02}") } else { format!("{m:02}:{s:02}:{frames:02}") }
 }
 
+
+pub(crate) fn format_number(value: f64, step: f64) -> String {
+    let decimals = if step >= 1.0 { 0 } else if step >= 0.1 { 1 } else if step >= 0.01 { 2 } else { 3 };
+    let text = format!("{value:.decimals$}");
+    if text == "-0" { "0".into() } else { text }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,10 +148,4 @@ mod tests {
         assert_eq!(timecode(editor::MediaTime::from_frame(90, fps).unwrap(), fps), "00:03:00");
         assert_eq!(timecode(editor::secs(3725.5), fps), "1:02:05:15");
     }
-}
-
-pub(crate) fn format_number(value: f64, step: f64) -> String {
-    let decimals = if step >= 1.0 { 0 } else if step >= 0.1 { 1 } else if step >= 0.01 { 2 } else { 3 };
-    let text = format!("{value:.decimals$}");
-    if text == "-0" { "0".into() } else { text }
 }

@@ -99,6 +99,7 @@ fn easing_button(c: &Ctx, path: &str, window: &mut Window, cx: &mut Context<Work
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn color_row(this: &mut Workspace, c: &Ctx, label: &str, key: &str, value: &str, animated_path: Option<&str>, window: &mut Window, cx: &mut Context<Workspace>, set: impl Fn(&mut Workspace, String, &mut Context<Workspace>) + Clone + 'static) -> Div {
     let field_key = format!("{}:{key}", c.r.element_id);
     let set_field = set.clone();
@@ -436,7 +437,8 @@ fn text_section(this: &mut Workspace, c: &Ctx, window: &mut Window, cx: &mut Con
         })));
     }
     let mut style = div().flex().gap(px(3.));
-    let toggles: [(&str, bool, fn(&mut TextData)); 4] = [
+    type StyleToggle = (&'static str, bool, fn(&mut TextData));
+    let toggles: [StyleToggle; 4] = [
         ("B", text.font_weight == FontWeight::Bold, |t| t.font_weight = if t.font_weight == FontWeight::Bold { FontWeight::Normal } else { FontWeight::Bold }),
         ("I", text.font_style == FontStyle::Italic, |t| t.font_style = if t.font_style == FontStyle::Italic { FontStyle::Normal } else { FontStyle::Italic }),
         ("U", text.text_decoration == TextDecoration::Underline, |t| {
@@ -658,7 +660,7 @@ fn effects_section(this: &mut Workspace, c: &Ctx, window: &mut Window, cx: &mut 
                         element.animations = element.animations.clone().and_then(|a| {
                             let prefix = format!("effects.{id}.");
                             let paths: Vec<String> = a.bindings.keys().filter(|p| p.starts_with(&prefix)).cloned().collect();
-                            paths.iter().fold(Some(a), |acc, path| animation::clear_property(acc.as_ref(), path))
+                            paths.iter().try_fold(a, |acc, path| animation::clear_property(Some(&acc), path))
                         });
                     })
                 }))),
@@ -706,10 +708,75 @@ fn adjustment_section(this: &mut Workspace, c: &Ctx, window: &mut Window, cx: &m
     s
 }
 
+fn transition_section(this: &mut Workspace, c: &Ctx, window: &mut Window, cx: &mut Context<Workspace>) -> Option<Div> {
+    let editor = this.editor.read(cx);
+    let track = editor.tracks().track(&c.r.track_id)?.clone();
+    let existing = track.transitions.iter().find(|t| t.from_id == c.r.element_id).cloned();
+    let has_next = editor::transitions::next_clip(&track, &c.r.element_id).is_some();
+    if existing.is_none() && !has_next {
+        return None;
+    }
+    let mut s = section("Transition to next clip", window);
+    match existing {
+        None => {
+            let r = c.r.clone();
+            s = s.child(button("add-transition", "Add transition ▾", window).on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                let entries = TransitionKind::ALL
+                    .iter()
+                    .map(|kind| {
+                        let (r, kind) = (r.clone(), *kind);
+                        MenuEntry::new(kind.label(), false, move |this, _, cx| {
+                            this.editor.update(cx, |editor, cx| {
+                                let _ = editor.add_transition(&r, kind, editor::transitions::DEFAULT_DURATION_SECONDS, cx);
+                            });
+                        })
+                    })
+                    .collect();
+                this.open_menu(event.position(), entries, cx);
+            })));
+        }
+        Some(transition) => {
+            let (r, kind) = (c.r.clone(), transition.kind);
+            let duration = transition.duration.to_seconds_f64();
+            s = s.child(row("Kind", window).child(button("transition-kind", format!("{} ▾", kind.label()), window).flex_1().on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                let entries = TransitionKind::ALL
+                    .iter()
+                    .map(|candidate| {
+                        let (r, candidate) = (r.clone(), *candidate);
+                        MenuEntry::new(candidate.label(), candidate == kind, move |this, _, cx| {
+                            this.editor.update(cx, |editor, cx| {
+                                let _ = editor.add_transition(&r, candidate, duration, cx);
+                            });
+                        })
+                    })
+                    .collect();
+                this.open_menu(event.position(), entries, cx);
+            }))));
+            let r = c.r.clone();
+            let field = this.text_field(&format!("{}:transition-duration", c.r.element_id), &format_number(duration, 0.01), "", window, cx, move |this, text, _, cx| {
+                if let Ok(seconds) = text.trim().trim_end_matches('s').parse::<f64>() {
+                    let r = r.clone();
+                    this.editor.update(cx, |editor, cx| {
+                        let _ = editor.add_transition(&r, kind, seconds.max(0.04), cx);
+                    });
+                }
+            });
+            let id = transition.id.clone();
+            s = s
+                .child(row("Duration s", window).child(div().flex_1().child(field)))
+                .child(button("remove-transition", "Remove transition", window).on_click(cx.listener(move |this, _, _, cx| {
+                    let id = id.clone();
+                    this.editor.update(cx, |editor, cx| editor.remove_transition(&id, cx));
+                })));
+        }
+    }
+    Some(s)
+}
+
 fn keyframes_section(c: &Ctx, window: &mut Window, cx: &mut Context<Workspace>) -> Option<Div> {
     let animations = c.element.animations.as_ref()?;
     let mut s = section("Animated properties", window);
-    for (path, _) in animations.bindings.iter() {
+    for path in animations.bindings.keys() {
         let count = animation::keyframes_of(Some(animations), path).len();
         let (r, path_owned) = (c.r.clone(), path.clone());
         s = s.child(
@@ -778,6 +845,9 @@ pub(super) fn render(this: &mut Workspace, window: &mut Window, cx: &mut Context
             }
             if matches!(c.element.kind, ElementKind::Effect(_)) {
                 body = body.child(adjustment_section(this, &c, window, cx));
+            }
+            if let Some(transition) = transition_section(this, &c, window, cx) {
+                body = body.child(transition);
             }
             if let Some(keys) = keyframes_section(&c, window, cx) {
                 body = body.child(keys);

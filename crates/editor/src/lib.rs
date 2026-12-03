@@ -9,5 +9,6 @@ pub mod params;
 pub mod retime;
 pub mod subtitles;
 pub mod timeline;
+pub mod transitions;
 
 pub use model::*;

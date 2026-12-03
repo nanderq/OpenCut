@@ -14,13 +14,14 @@ pub(crate) enum Tab {
     Text,
     Stickers,
     Effects,
+    Transitions,
     Captions,
     Adjustment,
     Settings,
 }
 
 impl Tab {
-    const ALL: [Tab; 7] = [Tab::Media, Tab::Text, Tab::Stickers, Tab::Effects, Tab::Captions, Tab::Adjustment, Tab::Settings];
+    const ALL: [Tab; 8] = [Tab::Media, Tab::Text, Tab::Stickers, Tab::Effects, Tab::Transitions, Tab::Captions, Tab::Adjustment, Tab::Settings];
 
     fn label(self) -> &'static str {
         match self {
@@ -28,6 +29,7 @@ impl Tab {
             Tab::Text => "Text",
             Tab::Stickers => "Stickers",
             Tab::Effects => "Effects",
+            Tab::Transitions => "Transitions",
             Tab::Captions => "Captions",
             Tab::Adjustment => "Adjust",
             Tab::Settings => "Settings",
@@ -74,6 +76,7 @@ pub(super) fn render(this: &mut Workspace, window: &mut Window, cx: &mut Context
         Tab::Text => text(window, cx),
         Tab::Stickers => stickers(this, window, cx),
         Tab::Effects => effects(this, window, cx),
+        Tab::Transitions => transitions(this, window, cx),
         Tab::Captions => captions(window, cx),
         Tab::Adjustment => adjustment(window, cx),
         Tab::Settings => super::dialogs::project_settings(this, window, cx),
@@ -271,6 +274,26 @@ fn effects(this: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace
         );
     }
     body.child(muted_text("Effects on an element affect only it; an adjustment layer affects everything below it.", window)).into_any_element()
+}
+
+fn transitions(this: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) -> AnyElement {
+    let selected = this.editor.read(cx).selection.last().cloned();
+    let mut body = section("Transitions", window);
+    for kind in editor::TransitionKind::ALL {
+        let r = selected.clone();
+        body = body.child(
+            button(SharedString::from(format!("transition-{kind:?}")), kind.label(), window)
+                .when(r.is_none(), |b| b.opacity(0.4))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(r) = r.clone() {
+                        this.editor.update(cx, |editor, cx| {
+                            let _ = editor.add_transition(&r, kind, editor::transitions::DEFAULT_DURATION_SECONDS, cx);
+                        });
+                    }
+                })),
+        );
+    }
+    body.child(muted_text("Select a clip, then pick a transition into the clip right after it on the same track. Edit or remove it in the properties panel.", window)).into_any_element()
 }
 
 fn captions(window: &mut Window, cx: &mut Context<Workspace>) -> AnyElement {

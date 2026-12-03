@@ -17,7 +17,7 @@ use compositor::{
 use editor::animation::{self, element_local_time};
 use editor::{
     Background, BlendMode, Effect, Element, ElementKind, MediaTime, ParamValue, ParamValues, Project, Track, Transform,
-    param_f64,
+    TransitionKind, param_f64,
 };
 use media::Frame;
 use raster::tiny_skia::{self, Pixmap};
@@ -193,6 +193,16 @@ struct Builder<'a> {
     items: Vec<FrameItemDescriptor>,
     uploads: Vec<TextureUpload>,
     texture_ids: Vec<String>,
+    /// The transition the element being built is in: kind, progress 0..1,
+    /// and whether it's the outgoing clip.
+    transition: Option<(TransitionKind, f64, bool)>,
+}
+
+/// What a transition does to a layer.
+enum Adjust {
+    Skip,
+    /// Draw, then cover with black at this opacity (dip to black).
+    Draw { black: f64 },
 }
 
 fn full_canvas(width: u32, height: u32) -> QuadTransformDescriptor {
@@ -354,8 +364,63 @@ impl Builder<'_> {
             .map(|id| (id, source_w, source_h))
     }
 
+    /// Applies the current transition to a layer (`editor::transitions`).
+    fn transition_adjust(&mut self, element: &Element, quad: &mut QuadTransformDescriptor, opacity: &mut f64, mask: &mut Option<LayerMaskDescriptor>) -> Adjust {
+        let Some((kind, p, outgoing)) = self.transition else { return Adjust::Draw { black: 0.0 } };
+        let w = self.width as f32;
+        match kind {
+            TransitionKind::Fade => {
+                // The incoming clip draws over the outgoing one, fading in.
+                if !outgoing {
+                    *opacity *= p;
+                }
+            }
+            TransitionKind::DipToBlack => {
+                return match (outgoing, p < 0.5) {
+                    (true, true) => Adjust::Draw { black: p * 2.0 },
+                    (false, false) => Adjust::Draw { black: (1.0 - p) * 2.0 },
+                    _ => Adjust::Skip,
+                };
+            }
+            TransitionKind::WipeLeft | TransitionKind::WipeRight if !outgoing && mask.is_none() => {
+                let (x0, x1) = if kind == TransitionKind::WipeLeft { ((1.0 - p) as f32 * w, w) } else { (0.0, p as f32 * w) };
+                let (cw, ch) = (self.width, self.height);
+                let hash = hash_of(&(x0.to_bits(), x1.to_bits(), cw, ch));
+                if let Some(texture_id) = self.texture(format!("{}:wipe", element.id), hash, move |_| {
+                    let mut pixmap = Pixmap::new(cw, ch)?;
+                    if let Some(rect) = tiny_skia::Rect::from_ltrb(x0, 0.0, x1.max(x0 + 0.01), ch as f32) {
+                        let mut paint = tiny_skia::Paint::default();
+                        paint.set_color(tiny_skia::Color::WHITE);
+                        pixmap.fill_rect(rect, &paint, tiny_skia::Transform::identity(), None);
+                    }
+                    Some(TextureContent::Pixmap(pixmap))
+                }) {
+                    *mask = Some(LayerMaskDescriptor { texture_id, feather: 0.0, inverted: false });
+                }
+            }
+            TransitionKind::WipeLeft | TransitionKind::WipeRight => {}
+            TransitionKind::SlideLeft => quad.center_x += if outgoing { -(p as f32) * w } else { (1.0 - p as f32) * w },
+            TransitionKind::SlideRight => quad.center_x += if outgoing { p as f32 * w } else { -(1.0 - p as f32) * w },
+        }
+        Adjust::Draw { black: 0.0 }
+    }
+
+    fn black_overlay(&mut self, opacity: f64) {
+        if opacity <= 0.0 {
+            return;
+        }
+        if let Some(id) = self.texture("transition:black".into(), 0, |_| {
+            let mut pixmap = Pixmap::new(2, 2)?;
+            pixmap.fill(tiny_skia::Color::BLACK);
+            Some(TextureContent::Pixmap(pixmap))
+        }) {
+            let (w, h) = (self.width, self.height);
+            self.push_layer(id, full_canvas(w, h), opacity, None, Vec::new(), None);
+        }
+    }
+
     fn element(&mut self, element: &Element) {
-        if element.is_hidden() || !self.is_active(element) {
+        if element.is_hidden() || !(self.is_active(element) || self.transition.is_some()) {
             return;
         }
         let local = element_local_time(self.time, element);
@@ -413,11 +478,14 @@ impl Builder<'_> {
         let Some((texture_id, source_w, source_h)) = source else { return };
         let quad = visual_quad(self.width, self.height, self.scale, &transform, source_w, source_h);
         let effects = effect_groups(element, &visual.effects, local, quad.width.round() as f64, quad.height.round() as f64);
-        let (mask, stroke) = self.mask(element, &quad);
+        let (mut mask, stroke) = self.mask(element, &quad);
+        let (mut quad, mut opacity) = (quad, opacity);
+        let Adjust::Draw { black } = self.transition_adjust(element, &mut quad, &mut opacity, &mut mask) else { return };
         self.push_layer(texture_id, quad, opacity, visual.blend_mode, effects, mask);
         if let Some(stroke) = stroke {
             self.push_layer(stroke, full_canvas(self.width, self.height), 1.0, None, Vec::new(), None);
         }
+        self.black_overlay(black);
     }
 
     /// The first mask's texture and stroke layer (`buildMaskArtifacts`).
@@ -501,7 +569,10 @@ impl Builder<'_> {
         let id = format!("{}:text", element.id);
         if let Some(id) = self.texture(id, hash, move |_| Some(TextureContent::Pixmap(raster::text::render_text_layer(&scaled, &resolved, w, h)))) {
             let effects = effect_groups(element, &text.visual.effects, local, w as f64, h as f64);
-            self.push_layer(id, full_canvas(w, h), opacity, text.visual.blend_mode, effects, None);
+            let (mut quad, mut opacity, mut mask) = (full_canvas(w, h), opacity, None);
+            let Adjust::Draw { black } = self.transition_adjust(element, &mut quad, &mut opacity, &mut mask) else { return };
+            self.push_layer(id, quad, opacity, text.visual.blend_mode, effects, mask);
+            self.black_overlay(black);
         }
     }
 }
@@ -537,6 +608,7 @@ pub fn build_frame(
         items: Vec::new(),
         uploads: Vec::new(),
         texture_ids: Vec::new(),
+        transition: None,
     };
     builder.background();
     let tracks = project.tracks();
@@ -551,6 +623,7 @@ pub fn build_frame(
     visible.reverse();
     for track in visible {
         for element in visible_sorted(track) {
+            builder.transition = editor::transitions::active(track, &element.id, time).map(|(t, p, outgoing)| (t.kind, p, outgoing));
             builder.element(element);
         }
     }

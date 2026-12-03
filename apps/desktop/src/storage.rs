@@ -111,14 +111,6 @@ fn add_recent(path: &Path, name: &str) {
     }
 }
 
-pub(crate) fn remove_recent(path: &Path) {
-    let mut recents = recent_projects();
-    recents.retain(|recent| recent.path != path);
-    if let Ok(json) = serde_json::to_string_pretty(&recents) {
-        let _ = std::fs::write(recent_file(), json);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

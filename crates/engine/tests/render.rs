@@ -292,3 +292,47 @@ fn cancelled_export_leaves_no_file() {
     assert!(matches!(result, Err(engine::export::ExportError::Cancelled)));
     assert!(!path.exists());
 }
+
+fn solid_png(name: &str, color: [u8; 4]) -> PathBuf {
+    let path = fixtures().join(name);
+    image::RgbaImage::from_pixel(64, 36, image::Rgba(color)).save(&path).unwrap();
+    path
+}
+
+#[test]
+fn transitions_mix_adjacent_clips() {
+    let red = asset(&solid_png("red.png", [255, 0, 0, 255]));
+    let green = asset(&solid_png("green.png", [0, 255, 0, 255]));
+    let mut renderer = renderer();
+    for kind in TransitionKind::ALL {
+        let mut project = project(64, 36);
+        let a = image_element(&red, 0.0, 2.0);
+        let b = image_element(&green, 2.0, 2.0);
+        let a_id = a.id.clone();
+        let main = project.tracks().main.id.clone();
+        insert_element(project.tracks_mut(), a, Placement::Track(main.clone()));
+        insert_element(project.tracks_mut(), b, Placement::Track(main.clone()));
+        project.media.push(red.clone());
+        project.media.push(green.clone());
+        editor::transitions::add_transition(project.tracks_mut(), &main, &a_id, kind, secs(1.0)).unwrap();
+        // Before the window: only red. After: only green. At the cut: halfway.
+        assert_eq!(renderer.render(&project, secs(1.0), 64, 36).unwrap().pixel(32, 18), [255, 0, 0, 255], "{kind:?}");
+        assert_eq!(renderer.render(&project, secs(3.0), 64, 36).unwrap().pixel(32, 18), [0, 255, 0, 255], "{kind:?}");
+        let mid = renderer.render(&project, secs(2.0), 64, 36).unwrap();
+        let (left, right) = (mid.pixel(8, 18), mid.pixel(56, 18));
+        match kind {
+            TransitionKind::Fade => {
+                assert!((left[0] as i32 - 128).abs() < 6 && (left[1] as i32 - 128).abs() < 6, "{left:?}");
+            }
+            TransitionKind::DipToBlack => assert!(left[0] < 8 && left[1] < 8, "{left:?}"),
+            TransitionKind::WipeLeft | TransitionKind::SlideLeft => {
+                assert_eq!((left[0], left[1]), (255, 0), "{kind:?} left {left:?}");
+                assert_eq!((right[0], right[1]), (0, 255), "{kind:?} right {right:?}");
+            }
+            TransitionKind::WipeRight | TransitionKind::SlideRight => {
+                assert_eq!((left[0], left[1]), (0, 255), "{kind:?} left {left:?}");
+                assert_eq!((right[0], right[1]), (255, 0), "{kind:?} right {right:?}");
+            }
+        }
+    }
+}
