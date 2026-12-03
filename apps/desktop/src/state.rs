@@ -797,30 +797,35 @@ impl Editor {
     // ---------------------------------------------------------------------
 
     pub(crate) fn import_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let mut media = Vec::new();
         for path in paths {
             let extension = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
             if matches!(extension.as_str(), "srt" | "ass" | "ssa") {
                 self.import_subtitles(&path, cx);
-                continue;
+            } else if extension != storage::EXTENSION {
+                media.push(path);
             }
-            if extension == storage::EXTENSION {
-                continue;
-            }
-            self.importing += 1;
-            cx.notify();
-            let task = cx.spawn(async move |this, cx| {
+        }
+        if media.is_empty() {
+            return;
+        }
+        self.importing += media.len();
+        cx.notify();
+        // Probe off the UI thread, adding assets in the order given.
+        let task = cx.spawn(async move |this, cx| {
+            for path in media {
                 let probe_path = path.clone();
-                let result = cx.background_executor().spawn(async move { media::probe(&probe_path).map(|info| (probe_path, info)) }).await;
+                let result = cx.background_executor().spawn(async move { media::probe(&probe_path) }).await;
                 let _ = this.update(cx, |editor, cx| {
                     editor.importing -= 1;
                     match result {
-                        Ok((path, info)) => editor.add_asset(path, info, cx),
+                        Ok(info) => editor.add_asset(path.clone(), info, cx),
                         Err(error) => editor.set_status(format!("Couldn't import {}: {error}", path.display()), true, cx),
                     }
                 });
-            });
-            self._tasks.push(task);
-        }
+            }
+        });
+        self._tasks.push(task);
     }
 
     fn add_asset(&mut self, path: PathBuf, info: media::MediaInfo, cx: &mut Context<Self>) {

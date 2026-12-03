@@ -119,7 +119,8 @@ fn distance(a: Point<Pixels>, b: Point<Pixels>) -> f32 {
     (dx * dx + dy * dy).sqrt()
 }
 
-fn on_mouse_down(this: &mut Workspace, event: &MouseDownEvent, _window: &mut Window, cx: &mut Context<Workspace>) {
+fn on_mouse_down(this: &mut Workspace, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Workspace>) {
+    this.focus_editor(window);
     let Some(area) = this.preview.area.get() else { return };
     let editor = this.editor.read(cx);
     let canvas = editor.project.settings.canvas_size;

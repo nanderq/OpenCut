@@ -403,6 +403,11 @@ impl Workspace {
     // Actions
     // ---------------------------------------------------------------------
 
+    /// Takes keyboard focus back from text fields so shortcuts work.
+    pub(crate) fn focus_editor(&self, window: &mut Window) {
+        window.focus(&self.focus_handle);
+    }
+
     fn with_editor(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Editor, &mut Context<Editor>)) {
         self.editor.update(cx, f);
     }

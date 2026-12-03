@@ -87,7 +87,9 @@ fn export(this: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>
     let (width, height) = engine::export::export_size(&editor.project);
     let canvas = editor.project.settings.canvas_size;
     let default_path = editor.default_export_path();
-    let path_input = this.text_field("export-path", &default_path.display().to_string(), "Output file", window, cx, |_, _, _, _| {});
+    // Keep what the user typed; start from the default.
+    let current_path = this.inputs.get("export-path").map(|input| input.read(cx).text()).unwrap_or_else(|| default_path.display().to_string());
+    let path_input = this.text_field("export-path", &current_path, "Output file", window, cx, |_, _, _, _| {});
     let mut formats = div().flex().gap(px(4.));
     for (format, label) in [(ExportFormat::Mp4, "MP4 (H.264 + AAC)"), (ExportFormat::WebM, "WebM (AV1 + Opus)")] {
         formats = formats.child(toggle_button(SharedString::from(format!("format-{label}")), label, settings.format == format, window).on_click(cx.listener(move |this, _, _, cx| {

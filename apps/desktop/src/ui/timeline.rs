@@ -113,7 +113,8 @@ fn snap_threshold(pps: f64) -> MediaTime {
     secs(ops::SNAP_THRESHOLD_PX / pps)
 }
 
-fn on_ruler_down(this: &mut Workspace, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Workspace>) {
+fn on_ruler_down(this: &mut Workspace, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Workspace>) {
+    this.focus_editor(window);
     let Some(g) = geometry(this, cx) else { return };
     let time = g.time_at(event.position.x);
     this.timeline.drag = Some(Drag::Scrub);
@@ -126,7 +127,8 @@ fn on_ruler_down(this: &mut Workspace, event: &MouseDownEvent, _: &mut Window, c
     cx.stop_propagation();
 }
 
-fn on_background_down(this: &mut Workspace, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Workspace>) {
+fn on_background_down(this: &mut Workspace, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Workspace>) {
+    this.focus_editor(window);
     let additive = event.modifiers.shift || event.modifiers.control || event.modifiers.platform;
     if !additive {
         this.editor.update(cx, |editor, cx| editor.deselect_all(cx));
@@ -526,7 +528,10 @@ pub(super) fn render(this: &mut Workspace, window: &mut Window, cx: &mut Context
             let (r_down, r_left, r_right, r_menu) = (r.clone(), r.clone(), r.clone(), r.clone());
             block = block
                 .child(div().absolute().left(px(4.)).top(px(2.)).text_size(px(10.)).text_color(colors.foreground).whitespace_nowrap().child(format!("{}{speed}{badge}", element.name)))
-                .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _, cx| on_element_down(this, &r_down, event, cx)))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.focus_editor(window);
+                    on_element_down(this, &r_down, event, cx)
+                }))
                 .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     element_menu(this, &r_menu, event.position, cx);
                     cx.stop_propagation();
@@ -541,7 +546,10 @@ pub(super) fn render(this: &mut Workspace, window: &mut Window, cx: &mut Context
                         .w(px(EDGE_HANDLE))
                         .cursor_ew_resize()
                         .hover(|s| s.bg(gpui::white().opacity(0.4)))
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| on_edge_down(this, &r_left, Edge::Start, cx))),
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                            this.focus_editor(window);
+                            on_edge_down(this, &r_left, Edge::Start, cx)
+                        })),
                 )
                 .child(
                     div()
@@ -553,7 +561,10 @@ pub(super) fn render(this: &mut Workspace, window: &mut Window, cx: &mut Context
                         .w(px(EDGE_HANDLE))
                         .cursor_ew_resize()
                         .hover(|s| s.bg(gpui::white().opacity(0.4)))
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| on_edge_down(this, &r_right, Edge::End, cx))),
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                            this.focus_editor(window);
+                            on_edge_down(this, &r_right, Edge::End, cx)
+                        })),
                 );
             rows.push(block.into_any_element());
         }

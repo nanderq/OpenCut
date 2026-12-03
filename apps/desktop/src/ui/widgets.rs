@@ -120,12 +120,27 @@ pub(crate) fn muted_text(text: impl Into<SharedString>, window: &Window) -> AnyE
 
 /// Formats seconds as m:ss.ff (frames) for the timecode display.
 pub(crate) fn timecode(time: editor::MediaTime, fps: editor::FrameRate) -> String {
-    let fps_value = fps.as_f64().unwrap_or(30.0);
-    let seconds = time.to_seconds_f64().max(0.0);
-    let whole = seconds.floor() as u64;
-    let frames = ((seconds - whole as f64) * fps_value).floor() as u64;
+    // Count whole frames so float error never shows frame 90 as 89.
+    let rate = fps.as_f64().unwrap_or(30.0);
+    let frame = time.to_frame_round(fps).unwrap_or(0).max(0) as f64;
+    let per_second = rate.round().max(1.0);
+    let whole = (frame / rate).floor() as u64;
+    let frames = (frame - (whole as f64 * rate)).round().min(per_second - 1.0).max(0.0) as u64;
     let (h, m, s) = (whole / 3600, (whole / 60) % 60, whole % 60);
     if h > 0 { format!("{h}:{m:02}:{s:02}:{frames:02}") } else { format!("{m:02}:{s:02}:{frames:02}") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timecode_counts_frames() {
+        let fps = editor::FrameRate::FPS_30;
+        assert_eq!(timecode(editor::MediaTime::from_frame(91, fps).unwrap(), fps), "00:03:01");
+        assert_eq!(timecode(editor::MediaTime::from_frame(90, fps).unwrap(), fps), "00:03:00");
+        assert_eq!(timecode(editor::secs(3725.5), fps), "1:02:05:15");
+    }
 }
 
 pub(crate) fn format_number(value: f64, step: f64) -> String {
