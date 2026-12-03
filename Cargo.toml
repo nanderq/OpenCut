@@ -2,7 +2,7 @@
 resolver = "3"
 members = [
   'apps/desktop',
-  # 'crates/*',
+  'crates/*',
 ]
 
 [workspace.package]
@@ -12,3 +12,26 @@ license = "MIT"
 
 [workspace.dependencies]
 gpui = "0.2.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+csscolorparser = "0.7"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+tiny-skia = "0.11"
+log = "0.4"
+pollster = "0.4"
+crossbeam-channel = "0.5"
+parking_lot = "0.12"
+time = { package = "opencut-time", path = "crates/time" }
+editor = { package = "opencut-editor", path = "crates/editor" }
+media = { package = "opencut-media", path = "crates/media" }
+engine = { package = "opencut-engine", path = "crates/engine" }
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev]
+opt-level = 1

@@ -1,0 +1,17 @@
+[package]
+name = "opencut-editor"
+description = "OpenCut's project model and edit operations"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "editor"
+
+[dependencies]
+time = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+csscolorparser = { workspace = true }

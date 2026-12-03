@@ -1,0 +1,11 @@
+[package]
+name = "opencut-engine"
+description = "Rendering, audio and export for OpenCut"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "engine"
+
+[dependencies]

@@ -1,0 +1,11 @@
+[package]
+name = "opencut-media"
+description = "Media probing, decoding and encoding for OpenCut, on FFmpeg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "media"
+
+[dependencies]
