@@ -34,6 +34,8 @@ pub struct MediaCache {
     videos: HashMap<String, VideoDecoder>,
     failed: HashMap<String, String>,
     images: HashMap<String, Arc<DecodedImage>>,
+    /// Where each cropped text texture sits on the canvas, by content hash.
+    pub text_bounds: HashMap<String, (u64, [u32; 4])>,
 }
 
 impl MediaCache {
@@ -45,6 +47,7 @@ impl MediaCache {
             videos: HashMap::new(),
             failed: HashMap::new(),
             images: HashMap::new(),
+            text_bounds: HashMap::new(),
         }
     }
 

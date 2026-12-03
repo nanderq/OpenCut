@@ -4327,6 +4327,7 @@ name = "opencut-engine"
 version = "0.1.0"
 dependencies = [
  "compositor",
+ "env_logger",
  "gpu",
  "image",
  "log",

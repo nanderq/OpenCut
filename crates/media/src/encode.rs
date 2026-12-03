@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use ffmpeg::ChannelLayout;
 use ffmpeg::format::Sample;
 use ffmpeg::format::sample::Type as SampleType;
-use ffmpeg::software::scaling::{Context as Scaler, Flags};
 
 use crate::{MediaError, Result, ffmpeg, init};
 
@@ -124,7 +123,8 @@ pub struct Encoder {
     video: VideoCodec,
     video_stream: usize,
     video_time_base: ffmpeg::Rational,
-    scaler: Scaler,
+    /// The frame being encoded, as YUV 4:2:0 planes.
+    planes: (Vec<u8>, Vec<u8>, Vec<u8>),
     audio: Option<AudioEncoder>,
     header_written: bool,
     /// Packets produced before the header could be written (H.264 needs its
@@ -132,6 +132,7 @@ pub struct Encoder {
     queued: Vec<(Vec<u8>, i64, bool)>,
     frames_in: u64,
     finished: bool,
+    timings: [std::time::Duration; 3],
 }
 
 fn encode_err(error: impl std::fmt::Display) -> MediaError {
@@ -163,7 +164,10 @@ impl Encoder {
                     .complexity(Complexity::High)
                     .skip_frames(false)
                     .intra_frame_period(IntraFramePeriod::from_num_frames(key_interval as u32))
-                    .num_threads(threads.min(16) as u16);
+                    .num_threads(threads.min(16) as u16)
+                    // Several slices per frame so OpenH264's threads have
+                    // work to share (one slice encodes on one thread).
+                    .max_slice_len((bitrate / (fps.max(1.0) as u32) / 8 / threads.max(1) as u32).clamp(1500, 64_000));
                 let encoder = openh264::encoder::Encoder::with_api_config(openh264::OpenH264API::from_source(), h264).map_err(encode_err)?;
                 VideoCodec::H264 { encoder: Box::new(encoder) }
             }
@@ -217,15 +221,6 @@ impl Encoder {
             None => None,
         };
 
-        let scaler = Scaler::get(
-            ffmpeg::format::Pixel::BGRA,
-            config.width,
-            config.height,
-            ffmpeg::format::Pixel::YUV420P,
-            config.width,
-            config.height,
-            Flags::BICUBIC,
-        )?;
 
         let mut encoder = Self {
             config,
@@ -233,12 +228,13 @@ impl Encoder {
             video,
             video_stream,
             video_time_base,
-            scaler,
+            planes: Default::default(),
             audio,
             header_written: false,
             queued: Vec::new(),
             frames_in: 0,
             finished: false,
+            timings: Default::default(),
         };
         if let VideoCodec::Av1 { context } = &encoder.video {
             let header = context.container_sequence_header();
@@ -336,27 +332,24 @@ impl Encoder {
         if bgra.len() != (width * height * 4) as usize {
             return Err(MediaError::Encode("frame size mismatch".into()));
         }
-        let mut source = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::BGRA, width, height);
-        let stride = source.stride(0);
-        let row = width as usize * 4;
-        {
-            let data = source.data_mut(0);
-            for y in 0..height as usize {
-                data[y * stride..y * stride + row].copy_from_slice(&bgra[y * row..(y + 1) * row]);
-            }
-        }
-        let mut yuv = ffmpeg::frame::Video::empty();
-        self.scaler.run(&source, &mut yuv)?;
+        let t0 = std::time::Instant::now();
+        let planes = &mut self.planes;
+        bgra_to_yuv420(bgra, width as usize, height as usize, planes);
+        let t1 = std::time::Instant::now();
+        self.timings[1] += t1 - t0;
         let index = self.frames_in as i64;
         self.frames_in += 1;
         match &mut self.video {
             VideoCodec::H264 { encoder } => {
+                let (cw, _) = chroma_size(width as usize, height as usize);
                 let slices = openh264::formats::YUVSlices::new(
-                    (yuv.data(0), yuv.data(1), yuv.data(2)),
+                    (&self.planes.0, &self.planes.1, &self.planes.2),
                     (width as usize, height as usize),
-                    (yuv.stride(0), yuv.stride(1), yuv.stride(2)),
+                    (width as usize, cw, cw),
                 );
+                let t3 = std::time::Instant::now();
                 let bitstream = encoder.encode(&slices).map_err(encode_err)?;
+                self.timings[2] += t3.elapsed();
                 let key = matches!(bitstream.frame_type(), openh264::encoder::FrameType::IDR | openh264::encoder::FrameType::I);
                 let data = bitstream.to_vec();
                 if data.is_empty() {
@@ -374,9 +367,10 @@ impl Encoder {
             }
             VideoCodec::Av1 { context } => {
                 let mut frame = context.new_frame();
-                for (plane, index) in frame.planes.iter_mut().zip(0..3) {
-                    plane.copy_from_raw_u8(yuv.data(index), yuv.stride(index), 1);
-                }
+                let (cw, _) = chroma_size(width as usize, height as usize);
+                frame.planes[0].copy_from_raw_u8(&self.planes.0, width as usize, 1);
+                frame.planes[1].copy_from_raw_u8(&self.planes.1, cw, 1);
+                frame.planes[2].copy_from_raw_u8(&self.planes.2, cw, 1);
                 context.send_frame(frame).map_err(encode_err)?;
                 self.drain_av1()
             }
@@ -461,6 +455,13 @@ impl Encoder {
         Ok(self.config.path.clone())
     }
 
+    /// Time spent per stage so far (for profiling).
+    pub fn timings(&self) -> String {
+        let n = self.frames_in.max(1) as f64;
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0 / n;
+        format!("copy {:.1} ms, colour convert {:.1} ms, encode {:.1} ms per frame", ms(self.timings[0]), ms(self.timings[1]), ms(self.timings[2]))
+    }
+
     pub fn path(&self) -> &Path {
         &self.config.path
     }
@@ -473,6 +474,60 @@ impl Drop for Encoder {
             let _ = std::fs::remove_file(&self.config.path);
         }
     }
+}
+
+fn chroma_size(width: usize, height: usize) -> (usize, usize) {
+    (width.div_ceil(2), height.div_ceil(2))
+}
+
+/// BGRA to planar YUV 4:2:0 with BT.601 limited-range coefficients (what
+/// swscale does by default, so colours match decoding), split across
+/// threads by rows.
+pub fn bgra_to_yuv420(bgra: &[u8], width: usize, height: usize, planes: &mut (Vec<u8>, Vec<u8>, Vec<u8>)) {
+    let (cw, ch) = chroma_size(width, height);
+    planes.0.resize(width * height, 0);
+    planes.1.resize(cw * ch, 0);
+    planes.2.resize(cw * ch, 0);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16);
+    // Bands of whole chroma rows (two luma rows each).
+    let band = ch.div_ceil(threads).max(1);
+    let (y_plane, u_plane, v_plane) = (&mut planes.0, &mut planes.1, &mut planes.2);
+    std::thread::scope(|scope| {
+        let y_bands = y_plane.chunks_mut(band * 2 * width);
+        let u_bands = u_plane.chunks_mut(band * cw);
+        let v_bands = v_plane.chunks_mut(band * cw);
+        for (index, ((y_band, u_band), v_band)) in y_bands.zip(u_bands).zip(v_bands).enumerate() {
+            scope.spawn(move || {
+                let first_row = index * band * 2;
+                let rows = y_band.len() / width;
+                for row in 0..rows {
+                    let source = &bgra[(first_row + row) * width * 4..(first_row + row + 1) * width * 4];
+                    let out = &mut y_band[row * width..(row + 1) * width];
+                    for (x, pixel) in source.as_chunks::<4>().0.iter().enumerate() {
+                        let (b, g, r) = (pixel[0] as i32, pixel[1] as i32, pixel[2] as i32);
+                        out[x] = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
+                    }
+                }
+                for crow in 0..u_band.len() / cw {
+                    let r0 = first_row + crow * 2;
+                    let r1 = (r0 + 1).min(height - 1);
+                    for cx in 0..cw {
+                        let (x0, x1) = (cx * 2, (cx * 2 + 1).min(width - 1));
+                        let (mut r, mut g, mut b) = (0i32, 0i32, 0i32);
+                        for (row, col) in [(r0, x0), (r0, x1), (r1, x0), (r1, x1)] {
+                            let i = (row * width + col) * 4;
+                            b += bgra[i] as i32;
+                            g += bgra[i + 1] as i32;
+                            r += bgra[i + 2] as i32;
+                        }
+                        let (r, g, b) = ((r + 2) >> 2, (g + 2) >> 2, (b + 2) >> 2);
+                        u_band[crow * cw + cx] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                        v_band[crow * cw + cx] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                    }
+                }
+            });
+        }
+    });
 }
 
 /// SPS and PPS NAL units (Annex B, with start codes) from an H.264 access
@@ -629,6 +684,22 @@ mod tests {
         encoder.push_frame(&vec![0u8; 64 * 64 * 4]).unwrap();
         drop(encoder);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn yuv_conversion_matches_bt601() {
+        // White, black, and pure red/green/blue in 2x2 blocks.
+        let mut planes = Default::default();
+        for ([b, g, r], (y, u, v)) in [([255, 255, 255], (235, 128, 128)), ([0, 0, 0], (16, 128, 128)), ([0, 0, 255], (82, 90, 240)), ([0, 255, 0], (145, 54, 34)), ([255, 0, 0], (41, 240, 110))] {
+            let bgra: Vec<u8> = (0..4).flat_map(|_| [b, g, r, 255]).collect();
+            bgra_to_yuv420(&bgra, 2, 2, &mut planes);
+            assert!((planes.0[0] as i32 - y).abs() <= 1, "y {} vs {y}", planes.0[0]);
+            assert!((planes.1[0] as i32 - u).abs() <= 1, "u {} vs {u}", planes.1[0]);
+            assert!((planes.2[0] as i32 - v).abs() <= 1, "v {} vs {v}", planes.2[0]);
+        }
+        // Odd sizes don't panic and fill every plane.
+        bgra_to_yuv420(&[128; 5 * 3 * 4], 5, 3, &mut planes);
+        assert_eq!((planes.0.len(), planes.1.len()), (15, 6));
     }
 
     #[test]

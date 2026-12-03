@@ -62,7 +62,6 @@ pub fn export(
     let frame_count = (duration.as_ticks() / ticks_per_frame).max(1);
     let (width, height) = export_size(project);
 
-    let mut renderer = Renderer::new(MediaCache::new(project_dir.clone(), None, None))?;
     if options.include_audio {
         audio_sources.load_project(project, project_dir.as_deref());
     }
@@ -76,27 +75,67 @@ pub fn export(
         audio_sample_rate: options.include_audio.then_some(SAMPLE_RATE),
     })?;
     let audio_rate = encoder.audio_sample_rate().unwrap_or(SAMPLE_RATE);
+
+    // Rendering (GPU + decoding) runs on its own thread a few frames ahead
+    // of encoding, so the two overlap.
+    let (frames_tx, frames_rx) = std::sync::mpsc::sync_channel::<Result<media::Frame, ExportError>>(4);
+    let render_project = project.clone();
+    let render_cancel = cancel.clone();
+    let render_dir = project_dir.clone();
+    let renderer_thread = std::thread::Builder::new()
+        .name("export-render".into())
+        .spawn(move || {
+            let mut renderer = match Renderer::new(MediaCache::new(render_dir, None, None)) {
+                Ok(renderer) => renderer,
+                Err(error) => {
+                    let _ = frames_tx.send(Err(error.into()));
+                    return;
+                }
+            };
+            for index in 0..frame_count {
+                if render_cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let time = MediaTime::from_ticks(index * ticks_per_frame);
+                let frame = renderer.render(&render_project, time, width, height).map_err(ExportError::from);
+                if frames_tx.send(frame).is_err() {
+                    return;
+                }
+            }
+        })
+        .expect("export render thread");
+
     let mut audio_written: u64 = 0;
+    let mut chunk = Vec::new();
+    let (mut wait, mut encode, mut audio) = (std::time::Duration::ZERO, std::time::Duration::ZERO, std::time::Duration::ZERO);
     for index in 0..frame_count {
         if cancel.load(Ordering::Relaxed) {
             return Err(ExportError::Cancelled);
         }
-        let time = MediaTime::from_ticks(index * ticks_per_frame);
-        let frame = renderer.render(project, time, width, height)?;
+        let t0 = std::time::Instant::now();
+        let frame = frames_rx.recv().map_err(|_| ExportError::Cancelled)??;
+        let t1 = std::time::Instant::now();
         encoder.push_frame(&frame.bgra)?;
+        let t2 = std::time::Instant::now();
+        wait += t1 - t0;
+        encode += t2 - t1;
         if options.include_audio {
             // Audio up to the end of this frame.
             let end_seconds = ((index + 1) * ticks_per_frame) as f64 / editor::TICKS_PER_SECOND as f64;
             let target = (end_seconds * audio_rate as f64).round() as u64;
             if target > audio_written {
-                let mut chunk = vec![0.0f32; ((target - audio_written) * 2) as usize];
+                chunk.resize(((target - audio_written) * 2) as usize, 0.0);
                 let start = MediaTime::from_seconds_f64(audio_written as f64 / audio_rate as f64).unwrap_or(MediaTime::ZERO);
                 mixer::mix(project, audio_sources, start, audio_rate, &mut chunk);
                 encoder.push_audio(&chunk)?;
                 audio_written = target;
             }
+            audio += t2.elapsed();
         }
         progress((index + 1) as f32 / frame_count as f32);
     }
+    let _ = renderer_thread.join();
+    let per = |d: std::time::Duration| d.as_secs_f64() * 1000.0 / frame_count as f64;
+    log::debug!("export: waiting for frames {:.1} ms, encoding {:.1} ms, audio {:.1} ms per frame", per(wait), per(encode), per(audio));
     Ok(encoder.finish()?)
 }

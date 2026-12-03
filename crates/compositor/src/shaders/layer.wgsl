@@ -11,16 +11,15 @@ struct LayerUniforms {
     opacity: f32,
     flip_x: f32,
     flip_y: f32,
-    _padding: vec2f,
+    // cos and sin of the rotation, computed once on the CPU.
+    rotation_cos_sin: vec2f,
 }
 
 @group(0) @binding(0) var source_texture: texture_2d<f32>;
 @group(0) @binding(1) var source_sampler: sampler;
 @group(1) @binding(0) var<uniform> uniforms: LayerUniforms;
 
-fn rotate_inverse(point: vec2f, angle: f32) -> vec2f {
-    let c = cos(angle);
-    let s = sin(angle);
+fn rotate_inverse(point: vec2f, c: f32, s: f32) -> vec2f {
     return vec2f(
         point.x * c + point.y * s,
         -point.x * s + point.y * c,
@@ -30,7 +29,7 @@ fn rotate_inverse(point: vec2f, angle: f32) -> vec2f {
 @fragment
 fn fragment_main(input: VertexOutput) -> @location(0) vec4f {
     let pixel = input.tex_coord * uniforms.resolution;
-    let local = rotate_inverse(pixel - uniforms.center, uniforms.rotation_radians);
+    let local = rotate_inverse(pixel - uniforms.center, uniforms.rotation_cos_sin.x, uniforms.rotation_cos_sin.y);
 
     let uv = vec2f(
         local.x / uniforms.size.x + 0.5,

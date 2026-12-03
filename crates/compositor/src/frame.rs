@@ -38,6 +38,10 @@ pub struct LayerDescriptor {
     #[serde(default)]
     pub effect_pass_groups: Vec<Vec<EffectPassDescriptor>>,
     pub mask: Option<LayerMaskDescriptor>,
+    /// The source has no transparent pixels, so a layer covering the whole
+    /// frame hides everything under it (desktop optimisation).
+    #[serde(default)]
+    pub opaque: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

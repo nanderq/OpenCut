@@ -31,6 +31,9 @@ pub struct Compositor {
     masks: MaskFeatherPipeline,
     layer_uniform_bind_group_layout: wgpu::BindGroupLayout,
     layer_pipeline: wgpu::RenderPipeline,
+    /// The layer shader with source-over blending, drawing straight onto the
+    /// scene (the fast path for plain layers).
+    layer_over_pipeline: wgpu::RenderPipeline,
     blend_uniform_bind_group_layout: wgpu::BindGroupLayout,
     blend_pipeline: wgpu::RenderPipeline,
     mask_uniform_bind_group_layout: wgpu::BindGroupLayout,
@@ -57,7 +60,9 @@ struct LayerUniformBuffer {
     opacity: f32,
     flip_x: f32,
     flip_y: f32,
-    _padding: [f32; 2], // WebGL requires uniform buffer sizes to be multiples of 16 bytes (40 → 48)
+    /// cos and sin of the rotation (also pads the struct to 48 bytes,
+    /// a multiple of 16 as WebGL requires).
+    rotation_cos_sin: [f32; 2],
 }
 
 #[repr(C)]
@@ -199,6 +204,42 @@ impl Compositor {
             multiview_mask: None,
             cache: None,
         });
+        let layer_over_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("compositor-layer-over-pipeline"),
+            layout: Some(&layer_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &fullscreen_shader,
+                entry_point: Some("vertex_main"),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<[f32; 2]>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x2,
+                        offset: 0,
+                        shader_location: 0,
+                    }],
+                }],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &layer_shader,
+                entry_point: Some("fragment_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: context.texture_format(),
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
+                        alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
         let blend_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("compositor-blend-pipeline"),
             layout: Some(&blend_pipeline_layout),
@@ -273,6 +314,7 @@ impl Compositor {
             masks: MaskFeatherPipeline::new(context),
             layer_uniform_bind_group_layout,
             layer_pipeline,
+            layer_over_pipeline,
             blend_uniform_bind_group_layout,
             blend_pipeline,
             mask_uniform_bind_group_layout,
@@ -302,16 +344,21 @@ impl Compositor {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("compositor-frame-encoder"),
                 });
-        let mut scene = self.create_cleared_texture(
-            context,
-            &mut encoder,
-            frame.width,
-            frame.height,
-            frame.clear.color,
-        );
-
-        for item in &frame.items {
+        let opaque_scene = frame.clear.color[3] >= 1.0;
+        let covering = if opaque_scene { covering_item(frame) } else { None };
+        let first = covering.unwrap_or(0);
+        // An opaque layer over the whole frame overwrites every pixel, so
+        // there's nothing to clear.
+        let mut scene = if covering.is_some() {
+            self.texture_pool.acquire(context, frame.width, frame.height, "compositor-cleared-texture")
+        } else {
+            self.create_cleared_texture(context, &mut encoder, frame.width, frame.height, frame.clear.color)
+        };
+        for item in &frame.items[first..] {
             match item {
+                FrameItemDescriptor::Layer(layer) if opaque_scene && is_plain(layer) => {
+                    self.draw_layer_over(context, &mut encoder, &scene, frame.width, frame.height, layer)?;
+                }
                 FrameItemDescriptor::Layer(layer) => {
                     let layer_texture = self.render_layer(context, &mut encoder, frame, layer)?;
                     scene = self.blend_texture(
@@ -602,7 +649,7 @@ impl Compositor {
                         opacity: layer.opacity,
                         flip_x: if layer.transform.flip_x { 1.0 } else { 0.0 },
                         flip_y: if layer.transform.flip_y { 1.0 } else { 0.0 },
-                        _padding: [0.0; 2],
+                        rotation_cos_sin: [layer.transform.rotation_degrees.to_radians().cos(), layer.transform.rotation_degrees.to_radians().sin()],
                     }),
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 });
@@ -640,6 +687,94 @@ impl Compositor {
             render_pass.set_bind_group(1, &uniform_bind_group, &[]);
             render_pass.draw(0..6, 0..1);
         }
+    }
+
+    fn draw_layer_over(
+        &self,
+        context: &GpuContext,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::Texture,
+        width: u32,
+        height: u32,
+        layer: &LayerDescriptor,
+    ) -> Result<(), CompositorError> {
+        let Some((sx, sy, sw, sh)) = layer_scissor(layer, width, height) else { return Ok(()) };
+        let source = self
+            .textures
+            .get(&layer.texture_id)
+            .ok_or_else(|| CompositorError::MissingTexture { texture_id: layer.texture_id.clone() })?
+            .texture();
+        let source_view = source.create_view(&wgpu::TextureViewDescriptor::default());
+        let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let source_bind_group = context
+            .device()
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("compositor-layer-source-bind-group"),
+                layout: context.texture_sampler_bind_group_layout(),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&source_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(context.linear_sampler()),
+                    },
+                ],
+            });
+        let uniform_buffer =
+            context
+                .device()
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("compositor-layer-uniform-buffer"),
+                    contents: bytemuck::bytes_of(&LayerUniformBuffer {
+                        resolution: [width as f32, height as f32],
+                        center: [layer.transform.center_x, layer.transform.center_y],
+                        size: [layer.transform.width, layer.transform.height],
+                        rotation_radians: layer.transform.rotation_degrees.to_radians(),
+                        opacity: layer.opacity,
+                        flip_x: if layer.transform.flip_x { 1.0 } else { 0.0 },
+                        flip_y: if layer.transform.flip_y { 1.0 } else { 0.0 },
+                        rotation_cos_sin: [layer.transform.rotation_degrees.to_radians().cos(), layer.transform.rotation_degrees.to_radians().sin()],
+                    }),
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                });
+        let uniform_bind_group = context
+            .device()
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("compositor-layer-uniform-bind-group"),
+                layout: &self.layer_uniform_bind_group_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buffer.as_entire_binding(),
+                }],
+            });
+
+        {
+            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("compositor-layer-over-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target_view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+            render_pass.set_pipeline(&self.layer_over_pipeline);
+            render_pass.set_scissor_rect(sx, sy, sw, sh);
+            render_pass.set_vertex_buffer(0, context.fullscreen_quad().slice(..));
+            render_pass.set_bind_group(0, &source_bind_group, &[]);
+            render_pass.set_bind_group(1, &uniform_bind_group, &[]);
+            render_pass.draw(0..6, 0..1);
+        }
+        Ok(())
     }
 
     fn apply_mask(
@@ -847,6 +982,49 @@ impl Compositor {
         let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
         context.encode_texture_blit_to_view(encoder, source, &target_view, "compositor-blit-pass");
     }
+}
+
+/// A layer the fast path can draw: plain source-over, nothing to apply.
+fn is_plain(layer: &LayerDescriptor) -> bool {
+    layer.blend_mode == BlendMode::Normal && layer.effect_pass_groups.is_empty() && layer.mask.is_none()
+}
+
+/// Index of the last layer that fully hides everything before it: opaque,
+/// plain, fully visible, unrotated and covering the frame.
+fn covering_item(frame: &FrameDescriptor) -> Option<usize> {
+    frame
+        .items
+        .iter()
+        .rposition(|item| match item {
+            FrameItemDescriptor::Layer(layer) => {
+                let t = &layer.transform;
+                let (w, h) = (frame.width as f32, frame.height as f32);
+                layer.opaque
+                    && is_plain(layer)
+                    && layer.opacity >= 1.0
+                    && (t.rotation_degrees % 360.0).abs() < 1e-3
+                    && t.center_x - t.width / 2.0 <= 0.5
+                    && t.center_y - t.height / 2.0 <= 0.5
+                    && t.center_x + t.width / 2.0 >= w - 0.5
+                    && t.center_y + t.height / 2.0 >= h - 0.5
+            }
+            FrameItemDescriptor::SceneEffect { .. } => false,
+        })
+}
+
+/// The pixels a layer can touch: its rotated quad's bounding box, clipped
+/// to the frame. None when it's off-frame.
+fn layer_scissor(layer: &LayerDescriptor, width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
+    let t = &layer.transform;
+    let (sin, cos) = t.rotation_degrees.to_radians().sin_cos();
+    let (hw, hh) = (t.width / 2.0, t.height / 2.0);
+    let ex = (hw * cos).abs() + (hh * sin).abs();
+    let ey = (hw * sin).abs() + (hh * cos).abs();
+    let x0 = (t.center_x - ex).floor().max(0.0) as u32;
+    let y0 = (t.center_y - ey).floor().max(0.0) as u32;
+    let x1 = ((t.center_x + ex).ceil().max(0.0) as u32).min(width);
+    let y1 = ((t.center_y + ey).ceil().max(0.0) as u32).min(height);
+    (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
 }
 
 fn map_effect_passes(passes: &[EffectPassDescriptor]) -> Vec<EffectPass> {

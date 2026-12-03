@@ -20,10 +20,26 @@ pub enum RenderError {
     Compositor(String),
 }
 
+/// Time spent in each stage, summed over renders (for profiling).
+#[derive(Debug, Default, Clone)]
+pub struct RenderStats {
+    pub frames: u32,
+    pub build: std::time::Duration,
+    pub upload: std::time::Duration,
+    pub composite: std::time::Duration,
+    pub readback: std::time::Duration,
+    pub gpu_wait: std::time::Duration,
+}
+
 pub struct Renderer {
+    pub stats: RenderStats,
+    /// Reused between frames of the same size.
+    readback_buffer: Option<(wgpu::Buffer, u64)>,
     context: GpuContext,
     compositor: Compositor,
     uploaded: HashMap<String, u64>,
+    /// Source textures by id, rewritten in place when the size matches.
+    textures: HashMap<String, (wgpu::Texture, u32, u32)>,
     pub cache: MediaCache,
 }
 
@@ -40,7 +56,7 @@ impl Renderer {
         let info = context.adapter().get_info();
         log::info!("renderer on {} ({:?})", info.name, info.backend);
         let compositor = Compositor::new(&context);
-        Ok(Self { context, compositor, uploaded: HashMap::new(), cache })
+        Ok(Self { stats: RenderStats::default(), readback_buffer: None, context, compositor, uploaded: HashMap::new(), textures: HashMap::new(), cache })
     }
 
     pub fn adapter_name(&self) -> String {
@@ -75,7 +91,8 @@ impl Renderer {
                 out
             }
         };
-        let texture = self.context.device().create_texture(&wgpu::TextureDescriptor {
+        let reuse = self.textures.get(id).filter(|(_, w, h)| (*w, *h) == (width, height)).map(|(t, _, _)| t.clone());
+        let texture = reuse.clone().unwrap_or_else(|| self.context.device().create_texture(&wgpu::TextureDescriptor {
             label: Some("opencut-source"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: 1,
@@ -84,21 +101,26 @@ impl Renderer {
             format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
-        });
+        }));
         self.context.queue().write_texture(
             wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
             &bytes,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) },
             wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         );
-        self.compositor.upsert_texture(id.to_string(), texture);
+        if reuse.is_none() {
+            self.textures.insert(id.to_string(), (texture.clone(), width, height));
+            self.compositor.upsert_texture(id.to_string(), texture);
+        }
     }
 
     /// Renders `project` at `time` into a `width` x `height` BGRA frame.
     pub fn render(&mut self, project: &Project, time: MediaTime, width: u32, height: u32) -> Result<Frame, RenderError> {
+        let t0 = std::time::Instant::now();
         let uploaded = std::mem::take(&mut self.uploaded);
         let built = build_frame(project, time, width, height, &mut self.cache, &|id, hash| uploaded.get(id) == Some(&hash));
         self.uploaded = uploaded;
+        let t1 = std::time::Instant::now();
         for upload in &built.uploads {
             self.upload(&upload.id, &upload.content);
             self.uploaded.insert(upload.id.clone(), upload.hash);
@@ -108,25 +130,40 @@ impl Renderer {
         let stale: Vec<String> = self.uploaded.keys().filter(|id| !used.contains(id)).cloned().collect();
         for id in stale {
             self.compositor.release_texture(&id);
+            self.textures.remove(&id);
             self.uploaded.remove(&id);
         }
+        let t2 = std::time::Instant::now();
         let texture = self
             .compositor
             .render_frame_to_texture(&self.context, &built.frame)
             .map_err(|e| RenderError::Compositor(e.to_string()))?;
-        Ok(self.read_back(&texture, width, height))
+        let t3 = std::time::Instant::now();
+        let frame = self.read_back(&texture, width, height);
+        let t4 = std::time::Instant::now();
+        self.stats.frames += 1;
+        self.stats.build += t1 - t0;
+        self.stats.upload += t2 - t1;
+        self.stats.composite += t3 - t2;
+        self.stats.readback += t4 - t3;
+        Ok(frame)
     }
 
-    fn read_back(&self, texture: &wgpu::Texture, width: u32, height: u32) -> Frame {
+    fn read_back(&mut self, texture: &wgpu::Texture, width: u32, height: u32) -> Frame {
         let device = self.context.device();
         let unpadded = width * 4;
         let padded = unpadded.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("opencut-readback"),
-            size: (padded * height) as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let size = (padded * height) as u64;
+        if self.readback_buffer.as_ref().is_none_or(|(_, s)| *s != size) {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("opencut-readback"),
+                size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            self.readback_buffer = Some((buffer, size));
+        }
+        let buffer = self.readback_buffer.as_ref().expect("buffer").0.clone();
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("opencut-readback") });
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
@@ -142,15 +179,22 @@ impl Renderer {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = sender.send(result);
         });
+        let wait = std::time::Instant::now();
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
         let _ = receiver.recv();
+        self.stats.gpu_wait += wait.elapsed();
         let data = slice.get_mapped_range();
         let bgra_source = self.context.texture_format() == wgpu::TextureFormat::Bgra8Unorm;
-        let mut bgra = Vec::with_capacity((unpadded * height) as usize);
-        for row in 0..height {
-            let start = (row * padded) as usize;
-            bgra.extend_from_slice(&data[start..start + unpadded as usize]);
-        }
+        let mut bgra = if padded == unpadded {
+            data.to_vec()
+        } else {
+            let mut bgra = Vec::with_capacity((unpadded * height) as usize);
+            for row in 0..height {
+                let start = (row * padded) as usize;
+                bgra.extend_from_slice(&data[start..start + unpadded as usize]);
+            }
+            bgra
+        };
         drop(data);
         buffer.unmap();
         if !bgra_source {
@@ -158,6 +202,7 @@ impl Renderer {
                 pixel.swap(0, 2);
             }
         }
-        Frame::new(width, height, bgra)
+        // The composite is always opaque (cleared to opaque black).
+        Frame::new_opaque(width, height, bgra)
     }
 }

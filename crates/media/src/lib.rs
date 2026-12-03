@@ -59,6 +59,8 @@ pub struct Frame {
     pub width: u32,
     pub height: u32,
     pub bgra: Vec<u8>,
+    /// Every pixel is fully opaque.
+    pub opaque: bool,
 }
 
 impl std::fmt::Debug for Frame {
@@ -70,7 +72,14 @@ impl std::fmt::Debug for Frame {
 impl Frame {
     pub fn new(width: u32, height: u32, bgra: Vec<u8>) -> Self {
         debug_assert_eq!(bgra.len(), (width * height * 4) as usize);
-        Self { width, height, bgra }
+        let opaque = bgra.iter().skip(3).step_by(4).all(|&a| a == 255);
+        Self { width, height, bgra, opaque }
+    }
+
+    /// A frame known to be opaque (decoded video), skipping the check.
+    pub fn new_opaque(width: u32, height: u32, bgra: Vec<u8>) -> Self {
+        debug_assert_eq!(bgra.len(), (width * height * 4) as usize);
+        Self { width, height, bgra, opaque: true }
     }
 
     pub fn from_rgba(width: u32, height: u32, mut rgba: Vec<u8>) -> Self {

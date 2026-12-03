@@ -11,6 +11,10 @@ use crate::{Frame, MediaError, Result, ffmpeg, init};
 use ffmpeg::format::Pixel;
 use ffmpeg::software::scaling::{Context as Scaler, Flags};
 
+/// Decoded frames kept for scrubbing (~2s at 30fps; 120MB at 1080p, less
+/// for the preview's smaller frames).
+const RECENT_FRAMES: usize = 60;
+
 /// Decoding forward is cheaper than seeking for gaps up to this long.
 const MAX_FORWARD_DECODE: f64 = 2.0;
 
@@ -34,6 +38,9 @@ pub struct VideoDecoder {
     current_converted: Option<(f64, Arc<Frame>)>,
     pending: Option<Decoded>,
     eof: bool,
+    /// Recently shown frames, so scrubbing back and forth doesn't seek and
+    /// re-decode from the last keyframe each time.
+    recent: std::collections::VecDeque<(f64, Arc<Frame>)>,
     pub width: u32,
     pub height: u32,
     pub duration: Option<f64>,
@@ -78,6 +85,7 @@ impl VideoDecoder {
             current_converted: None,
             pending: None,
             eof: false,
+            recent: std::collections::VecDeque::new(),
             width,
             height,
             duration,
@@ -139,6 +147,9 @@ impl VideoDecoder {
         // Half a frame of slack so frame-aligned requests land on their frame
         // despite rounding.
         let target = seconds + self.frame_duration * 0.5;
+        if let Some((_, frame)) = self.recent.iter().find(|(time, _)| *time <= target && target < time + self.frame_duration) {
+            return Ok(Some(frame.clone()));
+        }
         if let Some((time, frame)) = &self.current_converted {
             let next_time = self.pending.as_ref().map(|p| p.time);
             if *time <= target && next_time.is_none_or(|next| target < next) && self.current.as_ref().is_some_and(|c| c.time == *time) {
@@ -184,6 +195,13 @@ impl VideoDecoder {
         }
         let frame = Arc::new(self.convert(time)?);
         self.current_converted = Some((time, frame.clone()));
+        // Only frames whose successor is known are safe to reuse by range.
+        if self.pending.is_some() {
+            self.recent.push_back((time, frame.clone()));
+            if self.recent.len() > RECENT_FRAMES {
+                self.recent.pop_front();
+            }
+        }
         Ok(Some(frame))
     }
 
@@ -209,7 +227,7 @@ impl VideoDecoder {
         for pixel in bgra.as_chunks_mut::<4>().0.iter_mut() {
             pixel[3] = 255;
         }
-        Ok(Frame::new(self.out_width, self.out_height, bgra))
+        Ok(Frame::new_opaque(self.out_width, self.out_height, bgra))
     }
 }
 

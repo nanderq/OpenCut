@@ -196,6 +196,8 @@ struct Builder<'a> {
     /// The transition the element being built is in: kind, progress 0..1,
     /// and whether it's the outgoing clip.
     transition: Option<(TransitionKind, f64, bool)>,
+    /// Texture ids whose pixels are all opaque.
+    opaque_textures: std::collections::HashSet<String>,
 }
 
 /// What a transition does to a layer.
@@ -260,7 +262,9 @@ impl Builder<'_> {
     }
 
     fn push_layer(&mut self, texture_id: String, transform: QuadTransformDescriptor, opacity: f64, blend: Option<BlendMode>, effects: Vec<Vec<EffectPassDescriptor>>, mask: Option<LayerMaskDescriptor>) {
+        let opaque = self.opaque_textures.contains(&texture_id);
         self.items.push(FrameItemDescriptor::Layer(LayerDescriptor {
+            opaque,
             texture_id,
             transform,
             opacity: opacity.clamp(0.0, 1.0) as f32,
@@ -288,6 +292,9 @@ impl Builder<'_> {
                     }
                     Some(TextureContent::Pixmap(pixmap))
                 }) {
+                    if editor::color::parse_rgba8(color, [0, 0, 0, 0])[3] == 255 {
+                        self.opaque_textures.insert(id.clone());
+                    }
                     self.push_layer(id, full_canvas(w, h), 1.0, None, Vec::new(), None);
                 }
             }
@@ -358,6 +365,9 @@ impl Builder<'_> {
             _ => (frame.width as f64, frame.height as f64),
         };
         let id = format!("{}:{suffix}", element.id);
+        if frame.opaque {
+            self.opaque_textures.insert(id.clone());
+        }
         let hash = hash_of(&(Arc::as_ptr(&frame) as usize, frame.width, frame.height));
         let frame_for_upload = frame.clone();
         self.texture(id, hash, move |_| Some(TextureContent::Frame(frame_for_upload)))
@@ -566,15 +576,71 @@ impl Builder<'_> {
         }
         let (w, h) = (self.width, self.height);
         let hash = hash_json(&(&scaled.content, &scaled.font_family, scaled.font_size, &resolved.color, &resolved.background_color, &resolved.background, &scaled.text_align, &scaled.font_weight, &scaled.font_style, &scaled.text_decoration, scaled.letter_spacing, scaled.line_height, &resolved.transform, w, h));
+        let effects = effect_groups(element, &text.visual.effects, local, w as f64, h as f64);
+        if !effects.is_empty() {
+            // Effects (blur) spread past the ink: keep the full-canvas layer.
+            let id = format!("{}:text-full", element.id);
+            if let Some(id) = self.texture(id, hash, move |_| Some(TextureContent::Pixmap(raster::text::render_text_layer(&scaled, &resolved, w, h)))) {
+                let (mut quad, mut opacity, mut mask) = (full_canvas(w, h), opacity, None);
+                let Adjust::Draw { black } = self.transition_adjust(element, &mut quad, &mut opacity, &mut mask) else { return };
+                self.push_layer(id, quad, opacity, text.visual.blend_mode, effects, mask);
+                self.black_overlay(black);
+            }
+            return;
+        }
         let id = format!("{}:text", element.id);
-        if let Some(id) = self.texture(id, hash, move |_| Some(TextureContent::Pixmap(raster::text::render_text_layer(&scaled, &resolved, w, h)))) {
-            let effects = effect_groups(element, &text.visual.effects, local, w as f64, h as f64);
-            let (mut quad, mut opacity, mut mask) = (full_canvas(w, h), opacity, None);
+        // The text texture is cropped to its ink, so the compositor only
+        // touches those pixels; the bounds are cached with the texture.
+        let mut bounds = self.cache.text_bounds.get(&id).filter(|(h, _)| *h == hash).map(|(_, b)| *b);
+        let id_for_cache = id.clone();
+        let texture = self.texture(id, hash, |cache| {
+            let full = raster::text::render_text_layer(&scaled, &resolved, w, h);
+            let (pixmap, rect) = crop_to_content(&full);
+            cache.text_bounds.insert(id_for_cache, (hash, rect));
+            bounds = Some(rect);
+            pixmap.map(TextureContent::Pixmap)
+        });
+        if let (Some(id), Some([x, y, bw, bh])) = (texture, bounds)
+            && bw > 0
+            && bh > 0
+        {
+            let mut quad = QuadTransformDescriptor {
+                center_x: x as f32 + bw as f32 / 2.0,
+                center_y: y as f32 + bh as f32 / 2.0,
+                width: bw as f32,
+                height: bh as f32,
+                rotation_degrees: 0.0,
+                flip_x: false,
+                flip_y: false,
+            };
+            let (mut opacity, mut mask) = (opacity, None);
             let Adjust::Draw { black } = self.transition_adjust(element, &mut quad, &mut opacity, &mut mask) else { return };
-            self.push_layer(id, quad, opacity, text.visual.blend_mode, effects, mask);
+            self.push_layer(id, quad, opacity, text.visual.blend_mode, Vec::new(), mask);
             self.black_overlay(black);
         }
     }
+}
+
+/// Crops a pixmap to its non-transparent pixels. Returns the crop (None
+/// when empty) and its rect `[x, y, w, h]` in the original.
+fn crop_to_content(pixmap: &Pixmap) -> (Option<Pixmap>, [u32; 4]) {
+    let (w, h) = (pixmap.width(), pixmap.height());
+    let data = pixmap.data();
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+    for y in 0..h {
+        let row = &data[(y * w * 4) as usize..((y + 1) * w * 4) as usize];
+        let Some(first) = row.as_chunks::<4>().0.iter().position(|p| p[3] != 0) else { continue };
+        let last = row.as_chunks::<4>().0.iter().rposition(|p| p[3] != 0).unwrap_or(first);
+        x0 = x0.min(first as u32);
+        x1 = x1.max(last as u32 + 1);
+        y0 = y0.min(y);
+        y1 = y + 1;
+    }
+    if x1 <= x0 || y1 <= y0 {
+        return (None, [0, 0, 0, 0]);
+    }
+    let rect = tiny_skia::IntRect::from_xywh(x0 as i32, y0 as i32, x1 - x0, y1 - y0).expect("non-empty");
+    (pixmap.clone_rect(rect), [x0, y0, x1 - x0, y1 - y0])
 }
 
 fn visible_sorted(track: &Track) -> Vec<&Element> {
@@ -609,6 +675,7 @@ pub fn build_frame(
         uploads: Vec::new(),
         texture_ids: Vec::new(),
         transition: None,
+        opaque_textures: Default::default(),
     };
     builder.background();
     let tracks = project.tracks();
