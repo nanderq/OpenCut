@@ -3911,6 +3911,14 @@ name = "opencut-media"
 version = "0.1.0"
 
 [[package]]
+name = "opencut-raster"
+version = "0.1.0"
+dependencies = [
+ "opencut-editor",
+ "tiny-skia",
+]
+
+[[package]]
 name = "opencut-time"
 version = "0.1.0"
 dependencies = [

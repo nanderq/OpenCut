@@ -6,6 +6,7 @@ pub mod color;
 pub mod history;
 pub mod model;
 pub mod retime;
+pub mod subtitles;
 pub mod timeline;
 
 pub use model::*;

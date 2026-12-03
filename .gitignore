@@ -8,3 +8,6 @@ docs/
 
 # moon runtime cache
 .moon/cache/
+
+# FFmpeg builds from crates/media/setup
+.cache/

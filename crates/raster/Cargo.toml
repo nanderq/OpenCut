@@ -1,0 +1,13 @@
+[package]
+name = "opencut-raster"
+description = "CPU rasterising for OpenCut: text, graphics, stickers and mask shapes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "raster"
+
+[dependencies]
+editor = { workspace = true }
+tiny-skia = { workspace = true }
