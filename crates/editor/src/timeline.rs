@@ -147,16 +147,16 @@ pub fn ripple_shift(tracks: &mut SceneTracks, track_id: &str, after: MediaTime, 
 pub fn delete_elements(tracks: &mut SceneTracks, refs: &[ElementRef], ripple: bool) {
     let mut removed: Vec<(String, MediaTime, MediaTime)> = Vec::new();
     for r in refs {
-        if let Some(track) = tracks.track_mut(&r.track_id) {
-            if let Some(index) = track.elements.iter().position(|element| element.id == r.element_id) {
-                let element = track.elements.remove(index);
-                removed.push((r.track_id.clone(), element.start_time, element.duration));
-            }
+        if let Some(track) = tracks.track_mut(&r.track_id)
+            && let Some(index) = track.elements.iter().position(|element| element.id == r.element_id)
+        {
+            let element = track.elements.remove(index);
+            removed.push((r.track_id.clone(), element.start_time, element.duration));
         }
     }
     if ripple {
         // Right to left, so earlier shifts don't move later gaps.
-        removed.sort_by(|a, b| b.1.cmp(&a.1));
+        removed.sort_by_key(|entry| std::cmp::Reverse(entry.1));
         for (track_id, start, duration) in removed {
             let free_after = gap_closable(tracks, &track_id, start, duration);
             ripple_shift(tracks, &track_id, start, free_after);
@@ -456,7 +456,7 @@ pub fn move_elements(tracks: &mut SceneTracks, refs: &[ElementRef], target: &Mov
             .into_iter()
             .filter(|(track_id, _, _)| !result.iter().any(|r| &r.track_id == track_id))
             .collect();
-        left_tracks.sort_by(|a, b| b.1.cmp(&a.1));
+        left_tracks.sort_by_key(|entry| std::cmp::Reverse(entry.1));
         for (track_id, start, duration) in left_tracks {
             let amount = gap_closable(tracks, &track_id, start, duration);
             ripple_shift(tracks, &track_id, start, amount);
@@ -601,10 +601,10 @@ pub fn paste_elements(tracks: &mut SceneTracks, items: &[ClipboardItem], at: Med
 pub fn toggle_hidden(tracks: &mut SceneTracks, refs: &[ElementRef]) {
     let any_visible = refs.iter().filter_map(|r| tracks.element(&r.track_id, &r.element_id)).any(|e| !e.is_hidden());
     for r in refs {
-        if let Some(element) = tracks.element_mut(&r.track_id, &r.element_id) {
-            if element.visual().is_some() {
-                element.hidden = Some(any_visible);
-            }
+        if let Some(element) = tracks.element_mut(&r.track_id, &r.element_id)
+            && element.visual().is_some()
+        {
+            element.hidden = Some(any_visible);
         }
     }
 }
@@ -832,7 +832,7 @@ mod tests {
         let t1_index = tracks.index_of(&t1).unwrap();
         // Onto t1 at 1s: overlaps the element there.
         let target = MoveTarget { delta: secs(-4.0), anchor: r.clone(), target_track_index: t1_index, new_track: false };
-        assert!(move_elements(&mut tracks, &[r.clone()], &target, false).is_none());
+        assert!(move_elements(&mut tracks, std::slice::from_ref(&r), &target, false).is_none());
         let target = MoveTarget { delta: secs(-3.0), anchor: r.clone(), target_track_index: t1_index, new_track: false };
         let moved = move_elements(&mut tracks, &[r], &target, false).unwrap();
         assert_eq!(moved[0].track_id, t1);
