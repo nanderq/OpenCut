@@ -1030,6 +1030,62 @@ impl Editor {
         });
     }
 
+    // Scenes (`core/managers/scenes-manager.ts`, `commands/scene/`).
+
+    pub(crate) fn switch_scene(&mut self, scene_id: &str, cx: &mut Context<Self>) {
+        if self.project.scenes.iter().any(|scene| scene.id == scene_id) && self.project.current_scene_id != scene_id {
+            let id = scene_id.to_string();
+            self.edit("Switch scene", cx, |project| {
+                project.current_scene_id = id;
+                true
+            });
+            self.selection.clear();
+            self.seek(MediaTime::ZERO, cx);
+        }
+    }
+
+    pub(crate) fn new_scene(&mut self, cx: &mut Context<Self>) {
+        let scene = Scene::new(format!("Scene {}", self.project.scenes.len() + 1), false);
+        let id = scene.id.clone();
+        self.edit("New scene", cx, |project| {
+            project.scenes.push(scene);
+            project.current_scene_id = id;
+            true
+        });
+        self.selection.clear();
+        self.seek(MediaTime::ZERO, cx);
+    }
+
+    pub(crate) fn rename_scene(&mut self, name: &str, cx: &mut Context<Self>) {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        self.edit("Rename scene", cx, |project| {
+            let scene = project.scene_mut();
+            if scene.name == name {
+                return false;
+            }
+            scene.name = name;
+            true
+        });
+    }
+
+    /// Deletes the current scene (never the main one).
+    pub(crate) fn delete_scene(&mut self, cx: &mut Context<Self>) {
+        if self.project.scene().is_main {
+            self.set_status("The main scene can't be deleted", true, cx);
+            return;
+        }
+        self.edit("Delete scene", cx, |project| {
+            let id = project.current_scene_id.clone();
+            project.scenes.retain(|scene| scene.id != id);
+            project.current_scene_id = project.scenes.iter().find(|s| s.is_main).unwrap_or(&project.scenes[0]).id.clone();
+            true
+        });
+        self.selection.clear();
+    }
+
     pub(crate) fn rename_project(&mut self, name: &str, cx: &mut Context<Self>) {
         let name = name.trim().to_string();
         if name.is_empty() {

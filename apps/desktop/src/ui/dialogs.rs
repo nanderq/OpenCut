@@ -309,10 +309,15 @@ pub(super) fn project_settings(this: &mut Workspace, window: &mut Window, cx: &m
         let colors = window.theme().colors;
         claude = claude.child(div().text_xs().text_color(if error { colors.destructive } else { colors.foreground }).child(message));
     }
+    let scene_name = this.editor.read(cx).project.scene().name.clone();
+    let scene_field = this.text_field("scene-name", &scene_name, "Scene name", window, cx, |this, value, _, cx| {
+        this.editor.update(cx, |editor, cx| editor.rename_scene(&value, cx));
+    });
     div()
         .flex()
         .flex_col()
         .child(claude)
+        .child(section("Current scene", window).child(scene_field))
         .child(section("Canvas", window).child(presets).child(row("Custom", window).child(div().w(px(70.)).child(width)).child("×").child(div().w(px(70.)).child(height))))
         .child(section("Frame rate", window).child(fps))
         .child(section("Background colour", window).child(swatches).child(hex))
