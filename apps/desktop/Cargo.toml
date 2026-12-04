@@ -26,3 +26,9 @@ dirs = "6"
 unicode-segmentation = "1"
 tiny_http = "0.12"
 base64 = "0.22"
+
+# Compile GPUI's Metal shaders when the app starts. Building them ahead of
+# time needs Apple's `metal` compiler, which Xcode 26 no longer installs by
+# default (it's a separate `xcodebuild -downloadComponent MetalToolchain`).
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui = { workspace = true, features = ["runtime_shaders"] }
