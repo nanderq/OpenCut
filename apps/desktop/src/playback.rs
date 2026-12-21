@@ -13,6 +13,11 @@ use std::time::{Duration, Instant};
 use editor::{MediaTime, Project};
 use engine::{AudioSources, SAMPLE_RATE, mixer};
 
+/// The output keeps running this long after a pause, so playing on is
+/// instant. After that it stops: a running output keeps the audio hardware
+/// powered and the computer from going to sleep.
+const IDLE_OUTPUT: Duration = Duration::from_secs(3);
+
 struct Shared {
     /// Debug aid: everything played is also appended here as raw f32
     /// stereo at SAMPLE_RATE (`OPENCUT_AUDIO_CAPTURE=<file>`).
@@ -28,6 +33,8 @@ struct Shared {
 #[derive(Clone)]
 pub(crate) struct Playback {
     shared: Arc<Shared>,
+    /// Runs the output; unparked when playback starts.
+    output: std::thread::Thread,
 }
 
 impl Playback {
@@ -41,13 +48,11 @@ impl Playback {
             position: AtomicU64::new(0),
             has_device: AtomicBool::new(false),
         });
-        let playback = Self { shared };
-        playback.start_output();
-        playback
+        let output = Self::start_output(shared.clone());
+        Self { shared, output }
     }
 
-    fn start_output(&self) {
-        let shared = self.shared.clone();
+    fn start_output(shared: Arc<Shared>) -> std::thread::Thread {
         // The cpal stream isn't Send everywhere, so a thread owns it for the
         // life of the app.
         std::thread::Builder::new()
@@ -56,10 +61,12 @@ impl Playback {
                 match open_stream(shared.clone()) {
                     Ok(stream) => {
                         shared.has_device.store(true, Ordering::Relaxed);
-                        log::info!("audio output started");
-                        let _keep = stream;
-                        loop {
-                            std::thread::park();
+                        log::info!("audio output ready");
+                        if let Err(error) = run_while_playing(&shared, &stream) {
+                            log::warn!("audio output failed ({error}); playing silently on a timer");
+                            drop(stream);
+                            shared.has_device.store(false, Ordering::Relaxed);
+                            timer_clock(shared);
                         }
                     }
                     Err(error) => {
@@ -68,7 +75,9 @@ impl Playback {
                     }
                 }
             })
-            .expect("audio thread");
+            .expect("audio thread")
+            .thread()
+            .clone()
     }
 
     pub(crate) fn set_project(&self, project: Arc<Project>) {
@@ -77,7 +86,8 @@ impl Playback {
 
     pub(crate) fn play(&self, from: MediaTime) {
         self.seek(from);
-        self.shared.playing.store(true, Ordering::Relaxed);
+        self.shared.playing.store(true, Ordering::Release);
+        self.output.unpark();
     }
 
     pub(crate) fn pause(&self) {
@@ -121,6 +131,35 @@ impl Shared {
     }
 }
 
+/// Waits until something plays.
+fn wait_for_play(shared: &Shared) {
+    while !shared.playing.load(Ordering::Acquire) {
+        std::thread::park();
+    }
+}
+
+/// Starts the output for playback and stops it once paused for a while.
+/// Returns only if the output can't be started.
+fn run_while_playing(shared: &Shared, stream: &cpal::Stream) -> Result<(), String> {
+    use cpal::traits::StreamTrait;
+    // On macOS a new stream is already running.
+    let _ = stream.pause();
+    loop {
+        wait_for_play(shared);
+        stream.play().map_err(|e| e.to_string())?;
+        let mut last_played = Instant::now();
+        while last_played.elapsed() < IDLE_OUTPUT {
+            std::thread::park_timeout(Duration::from_millis(500));
+            if shared.playing.load(Ordering::Acquire) {
+                last_played = Instant::now();
+            }
+        }
+        if let Err(error) = stream.pause() {
+            log::warn!("can't stop the audio output: {error}");
+        }
+    }
+}
+
 /// Without an audio device, a timer advances the clock in real time (and
 /// still mixes, so a capture file gets what would have played).
 fn timer_clock(shared: Arc<Shared>) {
@@ -128,6 +167,10 @@ fn timer_clock(shared: Arc<Shared>) {
     let mut carry = 0.0f64;
     let mut buffer = Vec::new();
     loop {
+        if !shared.playing.load(Ordering::Acquire) {
+            wait_for_play(&shared);
+            last = Instant::now();
+        }
         std::thread::sleep(Duration::from_millis(5));
         let now = Instant::now();
         let elapsed = now - last;
@@ -145,7 +188,7 @@ fn timer_clock(shared: Arc<Shared>) {
 }
 
 fn open_stream(shared: Arc<Shared>) -> Result<cpal::Stream, String> {
-    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use cpal::traits::{DeviceTrait, HostTrait};
     let host = cpal::default_host();
     let device = host.default_output_device().ok_or("no output device")?;
     let supported = device.default_output_config().map_err(|e| e.to_string())?;
@@ -177,6 +220,31 @@ fn open_stream(shared: Arc<Shared>) -> Result<cpal::Stream, String> {
             None,
         )
         .map_err(|e| e.to_string())?;
-    stream.play().map_err(|e| e.to_string())?;
     Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs with or without an audio device; both have to keep time.
+    #[test]
+    fn the_clock_runs_only_while_playing() {
+        let playback = Playback::new(Arc::new(Project::new("clock")), AudioSources::new());
+        let moved = |wait: u64| {
+            let before = playback.position();
+            std::thread::sleep(Duration::from_millis(wait));
+            (playback.position() - before).to_seconds_f64()
+        };
+        assert_eq!(moved(200), 0.0);
+        playback.play(editor::secs(1.0));
+        assert!(moved(2000) > 0.5, "didn't start");
+        playback.pause();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(moved(200), 0.0);
+        // Long enough for the output to have stopped.
+        std::thread::sleep(IDLE_OUTPUT + Duration::from_secs(1));
+        playback.play(editor::secs(1.0));
+        assert!(moved(2000) > 0.5, "didn't start again");
+    }
 }

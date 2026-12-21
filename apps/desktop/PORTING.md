@@ -234,6 +234,12 @@ before, 124 MB after; decoding 1.8s before, 1.9s after.
 Pressing play no longer works out every waveform again, and two loads at once
 no longer decode a file twice.
 
+### Audio output only while playing
+
+The output used to run from launch to quit, which keeps the audio hardware on
+and stops a Mac from going to sleep (`pmset -g assertions`). It now starts with
+playback and stops 3s after a pause.
+
 ### Tried without a gain
 
 Full link-time optimisation with one codegen unit: same speed within noise in
