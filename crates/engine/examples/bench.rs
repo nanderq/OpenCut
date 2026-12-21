@@ -77,6 +77,38 @@ fn main() {
         println!("scrub 960x540: {:.1} ms/frame", start.elapsed().as_secs_f64() * 1000.0 / times.len() as f64);
     }
 
+    // Playback in real time over cuts: how long the preview waits for each
+    // frame. Every piece starts somewhere else in the source, as in an edit.
+    {
+        let mut edit = project.clone();
+        let track = edit.tracks().main.id.clone();
+        let whole = edit.tracks().main.elements[0].clone();
+        edit.tracks_mut().main.elements.clear();
+        for (index, trim) in [0.0, 3.5, 1.5, 4.5].into_iter().enumerate() {
+            let mut piece = whole.clone();
+            piece.id = new_id();
+            piece.start_time = secs(index as f64);
+            piece.duration = secs(1.0);
+            piece.trim_start = secs(trim);
+            insert_element(edit.tracks_mut(), piece, Placement::Track(track.clone()));
+        }
+        let mut renderer = Renderer::new(MediaCache::new(None, Some(1280), None)).unwrap();
+        renderer.render(&edit, MediaTime::ZERO, 960, 540).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let start = Instant::now();
+        let mut times: Vec<f64> = Vec::new();
+        for i in 0..120 {
+            let due = start + std::time::Duration::from_secs_f64(i as f64 / fps);
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            let t = Instant::now();
+            renderer.render(&edit, secs(i as f64 / fps), 960, 540).unwrap();
+            times.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let late = times.iter().filter(|t| **t > 1000.0 / fps).count();
+        let average = times.iter().sum::<f64>() / times.len() as f64;
+        println!("playback with 3 cuts: {average:.1} ms/frame, worst {:.0} ms, {late} of {} late", times.iter().fold(0.0f64, |a, b| a.max(*b)), times.len());
+    }
+
     let out = std::env::temp_dir().join("opencut-bench.mp4");
     let options = engine::export::ExportOptions { path: out.clone(), format: media::encode::ExportFormat::Mp4, quality: media::encode::Quality::High, include_audio: true, fps: None };
     let start = Instant::now();

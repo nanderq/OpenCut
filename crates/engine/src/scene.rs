@@ -342,11 +342,9 @@ impl Builder<'_> {
         let project = self.project;
         let media_id = element.media_id()?;
         let asset = project.media(media_id)?;
-        let clip = self.time - element.start_time;
         let frame = match &element.kind {
             ElementKind::Video(_) => {
-                let rate = editor::retime::rate(element.retime());
-                let source = element.trim_start + editor::retime::source_span(clip, rate);
+                let source = crate::sources::source_time(element, self.time);
                 self.cache.video_frame(&element.id, asset, source.to_seconds_f64())?
             }
             ElementKind::Image(_) => {

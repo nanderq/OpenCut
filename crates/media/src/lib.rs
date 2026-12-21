@@ -4,8 +4,11 @@
 //! through the `image` crate, so animated GIF/WebP/PNG keep their frames.
 //!
 //! The FFmpeg build is LGPL with no external libraries, so it has no H.264
-//! or VP8/VP9/AV1 encoder. Exports encode H.264 with OpenH264 and AV1 with
-//! rav1e, and mux and encode audio (AAC, Opus) with FFmpeg.
+//! or VP8/VP9/AV1 encoder of its own. Exports encode H.264 with OpenH264 and
+//! AV1 with rav1e, and mux and encode audio (AAC, Opus) with FFmpeg.
+//!
+//! On macOS, decoding and H.264 encoding use the hardware video engine
+//! (VideoToolbox) and fall back to the above where it can't.
 
 use std::path::Path;
 use std::sync::Once;
@@ -17,6 +20,8 @@ pub mod encode;
 pub mod image;
 pub mod probe;
 pub mod video;
+#[cfg(target_os = "macos")]
+mod videotoolbox;
 
 pub use audio::{AudioBuffer, decode_audio};
 pub use encode::{Encoder, EncoderConfig, ExportFormat};
@@ -49,6 +54,13 @@ pub fn init() {
         ffmpeg::init().expect("FFmpeg failed to initialise");
         ffmpeg::util::log::set_level(if std::env::var_os("OPENCUT_FFMPEG_LOG").is_some() { ffmpeg::util::log::Level::Debug } else { ffmpeg::util::log::Level::Error });
     });
+}
+
+/// Whether to try the hardware video engine. `OPENCUT_NO_HWACCEL=1` turns
+/// it off, to compare or to rule it out.
+pub(crate) fn hardware_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| cfg!(target_os = "macos") && std::env::var_os("OPENCUT_NO_HWACCEL").is_none())
 }
 
 /// A decoded picture: BGRA, 8 bits per channel, straight (not

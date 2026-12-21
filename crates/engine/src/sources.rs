@@ -5,9 +5,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use editor::{MediaAsset, Project};
+use editor::{Element, ElementKind, MediaAsset, MediaTime, Project};
 use media::image::DecodedImage;
-use media::{AudioBuffer, Frame, VideoDecoder};
+use media::{AudioBuffer, Frame};
+
+use crate::streams::VideoStream;
 
 /// Sample rate everything is mixed at.
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -24,6 +26,23 @@ pub fn resolve_media_path(asset: &MediaAsset, project_dir: Option<&Path>) -> Pat
     }
 }
 
+/// Clips starting within this many seconds are opened ahead of time.
+const PREPARE_AHEAD: f64 = 1.5;
+
+/// Decoders kept for clips not on screen, for scrubbing back over a cut.
+const IDLE_VIDEOS: usize = 3;
+
+struct CachedVideo {
+    stream: VideoStream,
+    /// The render that last used (or prepared) it.
+    used: u64,
+}
+
+/// Where in its source a video element is at timeline time `time`.
+pub(crate) fn source_time(element: &Element, time: MediaTime) -> MediaTime {
+    element.trim_start + editor::retime::source_span(time - element.start_time, editor::retime::rate(element.retime()))
+}
+
 /// Video decoders and decoded images for rendering. One decoder per
 /// element, so two clips of the same file don't fight over its position.
 pub struct MediaCache {
@@ -31,7 +50,8 @@ pub struct MediaCache {
     /// Preview decodes frames no bigger than this; export uses full size.
     pub max_video_size: Option<u32>,
     pub max_image_size: Option<u32>,
-    videos: HashMap<String, VideoDecoder>,
+    videos: HashMap<String, CachedVideo>,
+    renders: u64,
     failed: HashMap<String, String>,
     images: HashMap<String, Arc<DecodedImage>>,
     /// Where each cropped text texture sits on the canvas, by content hash.
@@ -45,6 +65,7 @@ impl MediaCache {
             max_video_size,
             max_image_size,
             videos: HashMap::new(),
+            renders: 0,
             failed: HashMap::new(),
             images: HashMap::new(),
             text_bounds: HashMap::new(),
@@ -54,31 +75,43 @@ impl MediaCache {
     /// The video frame showing at `seconds` of `asset`, decoded for `key`
     /// (usually the element id).
     pub fn video_frame(&mut self, key: &str, asset: &MediaAsset, seconds: f64) -> Option<Arc<Frame>> {
-        let cache_key = format!("{key}|{}", asset.id);
-        if self.failed.contains_key(&cache_key) {
-            return None;
-        }
-        if !self.videos.contains_key(&cache_key) {
+        self.video(key, asset).frame(seconds)
+    }
+
+    fn video(&mut self, key: &str, asset: &MediaAsset) -> &mut VideoStream {
+        let renders = self.renders;
+        let video = self.videos.entry(format!("{key}|{}", asset.id)).or_insert_with(|| {
             let path = resolve_media_path(asset, self.project_dir.as_deref());
-            match VideoDecoder::open(&path, self.max_video_size) {
-                Ok(decoder) => {
-                    self.videos.insert(cache_key.clone(), decoder);
-                }
-                Err(error) => {
-                    log::warn!("can't open {}: {error}", path.display());
-                    self.failed.insert(cache_key, error.to_string());
-                    return None;
-                }
+            CachedVideo { stream: VideoStream::new(path, self.max_video_size), used: renders }
+        });
+        video.used = renders;
+        &mut video.stream
+    }
+
+    /// Call after rendering `time`: opens clips that are about to start, and
+    /// closes the decoders of clips that have been off screen longest.
+    pub(crate) fn finish_render(&mut self, project: &Project, time: MediaTime) {
+        let soon = time + editor::secs(PREPARE_AHEAD);
+        for (_, element) in project.tracks().all_elements() {
+            if !matches!(element.kind, ElementKind::Video(_)) || element.is_hidden() || element.start_time <= time || element.start_time > soon {
+                continue;
+            }
+            let Some(asset) = element.media_id().and_then(|id| project.media(id)) else { continue };
+            let step = 1.0 / asset.fps.filter(|fps| *fps > 0.0).unwrap_or(30.0);
+            let new = !self.videos.contains_key(&format!("{}|{}", element.id, asset.id));
+            let stream = self.video(&element.id, asset);
+            if new {
+                stream.prepare(source_time(element, element.start_time).to_seconds_f64(), step);
             }
         }
-        let decoder = self.videos.get_mut(&cache_key)?;
-        match decoder.frame_at(seconds) {
-            Ok(frame) => frame,
-            Err(error) => {
-                log::warn!("decode error in {}: {error}", asset.name);
-                None
+        let mut idle: Vec<(u64, String)> = self.videos.iter().filter(|(_, v)| v.used < self.renders).map(|(key, v)| (v.used, key.clone())).collect();
+        if idle.len() > IDLE_VIDEOS {
+            idle.sort();
+            for (_, key) in &idle[..idle.len() - IDLE_VIDEOS] {
+                self.videos.remove(key);
             }
         }
+        self.renders += 1;
     }
 
     pub fn image(&mut self, asset: &MediaAsset) -> Option<Arc<DecodedImage>> {
@@ -165,5 +198,85 @@ impl AudioSources {
 
     pub fn insert(&self, media_id: &str, buffer: Arc<AudioBuffer>) {
         self.inner.lock().expect("audio sources").buffers.insert(media_id.to_string(), buffer);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use editor::timeline::{Placement, insert_element};
+    use editor::{VideoData, Visual, secs};
+
+    /// A 3s clip whose frames all differ, made with the `ffmpeg` CLI.
+    fn sample() -> Option<PathBuf> {
+        // Tests run at once; only one may write the file.
+        static WRITING: Mutex<()> = Mutex::new(());
+        let _guard = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/media-fixtures");
+        std::fs::create_dir_all(&dir).ok()?;
+        let path = dir.join("streams.mp4");
+        if !path.exists() {
+            let args = ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=3", "-pix_fmt", "yuv420p"];
+            std::process::Command::new("ffmpeg").args(args).arg(&path).status().ok()?;
+        }
+        path.exists().then_some(path)
+    }
+
+    /// `count` one-second pieces of the clip, one after another.
+    fn cut_project(path: &Path, count: usize) -> Project {
+        let mut project = Project::new("cuts");
+        let asset = MediaAsset {
+            id: "clip".into(),
+            name: "clip".into(),
+            media_type: editor::MediaType::Video,
+            path: path.to_string_lossy().into(),
+            width: Some(320),
+            height: Some(240),
+            duration: Some(secs(3.0)),
+            fps: Some(30.0),
+            has_audio: false,
+            animated: false,
+        };
+        let track = project.tracks().main.id.clone();
+        for index in 0..count {
+            let kind = ElementKind::Video(VideoData { media_id: asset.id.clone(), volume: None, muted: None, is_source_audio_enabled: None, retime: None, visual: Visual::default() });
+            let mut piece = Element::new("piece", secs(index as f64), secs(1.0), kind);
+            piece.trim_start = secs((index % 3) as f64);
+            insert_element(project.tracks_mut(), piece, Placement::Track(track.clone()));
+        }
+        project.media.push(asset);
+        project
+    }
+
+    #[test]
+    fn decoding_ahead_shows_the_same_frames() {
+        let Some(path) = sample() else { return };
+        let mut plain = media::VideoDecoder::open(&path, None).unwrap();
+        let mut stream = VideoStream::new(path, None);
+        // Playing, skipping frames, jumping back and forward, then playing on.
+        let times = (0..20).map(|n| n as f64).chain((20..40).step_by(3).map(|n| n as f64)).chain([5.0, 80.0, 6.0, 7.0, 8.0, 9.0]);
+        for n in times {
+            let (got, expected) = (stream.frame(n / 30.0).unwrap(), plain.frame_at(n / 30.0).unwrap().unwrap());
+            assert!(*got == *expected, "frame {n} differs");
+        }
+    }
+
+    #[test]
+    fn opens_the_next_clip_early_and_closes_old_ones() {
+        let Some(path) = sample() else { return };
+        let project = cut_project(&path, 12);
+        let ids: Vec<String> = project.tracks().main.elements.iter().map(|e| format!("{}|clip", e.id)).collect();
+        let mut cache = MediaCache::new(None, None, None);
+        for (index, element) in project.tracks().main.elements.iter().enumerate() {
+            let time = element.start_time + secs(0.5);
+            cache.video_frame(&element.id, &project.media[0], source_time(element, time).to_seconds_f64()).unwrap();
+            cache.finish_render(&project, time);
+            assert!(cache.videos.contains_key(&ids[index]));
+            if let Some(next) = ids.get(index + 1) {
+                assert!(cache.videos.contains_key(next), "clip after {index} isn't open yet");
+            }
+            assert!(cache.videos.len() <= IDLE_VIDEOS + 3, "{} decoders open", cache.videos.len());
+        }
+        assert!(!cache.videos.contains_key(&ids[0]));
     }
 }

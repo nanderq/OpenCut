@@ -7,6 +7,7 @@ pub mod mixer;
 pub mod renderer;
 pub mod scene;
 pub mod sources;
+mod streams;
 
 pub use renderer::Renderer;
 pub use sources::{AudioSources, MediaCache, SAMPLE_RATE};

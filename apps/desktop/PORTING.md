@@ -175,6 +175,34 @@ the video layer plus the 8 MB readback) and H.264 encoding sharing the same
 four cores; on a machine with a real GPU the composite takes about a
 millisecond. Not measured on real GPU hardware.
 
+### Decoding ahead, and the Mac's video engine
+
+The figures above come from a machine without a GPU, which hid two problems
+that show on a real Mac: each frame was decoded only once the preview asked
+for it, and FFmpeg was built without VideoToolbox. Now:
+
+- Each clip decodes a few frames ahead on its own thread, and clips are opened
+  1.5s before they start (`crates/engine/src/streams.rs`).
+- Decoders of clips off screen are closed, all but the last three, and the
+  frame cache of each is limited to 192 MB.
+- macOS decodes video and encodes H.264 in hardware, and falls back to
+  software. `OPENCUT_NO_HWACCEL=1` turns it off. Needs the FFmpeg build from
+  `bun run crates/media/setup/setup.ts` (rerun it after updating).
+
+Same bench on an M1 (8 cores), 6s clips at 30fps:
+
+| | 1080p H.264 before | after | 4K HEVC before | after |
+| --- | --- | --- | --- | --- |
+| Playback, average wait per frame | 15 ms | 4 ms | 45 ms | 3-6 ms |
+| Playback, longest wait (at a cut) | 390-430 ms | 12-18 ms | 1746 ms | 20-33 ms |
+| Export 1080p MP4 | 130-134 fps | 148-151 fps | 46 fps | 59-63 fps |
+| Peak memory of the bench | 1.2 GB | 0.8 GB | 3.2 GB | 1.1 GB |
+
+Preview renders in a tight loop got slower for 4K (12 to 16-20 ms), since the
+video engine decodes one frame at a time; that still keeps up with 60fps
+only just. The app itself, playing 4K over five cuts, went from 307% to
+11-16% CPU.
+
 ## Desktop changes to the shared crates
 
 - `gpu`: no wgpu debug/validation flags on native builds — the Vulkan loader

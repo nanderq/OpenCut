@@ -1,6 +1,6 @@
 //! Export encoding and muxing (`services/renderer/scene-exporter.ts`).
 //!
-//! MP4 is H.264 (OpenH264) + AAC; WebM is AV1 (rav1e) + Opus. FFmpeg's
+//! MP4 is H.264 (the hardware encoder on a Mac, else OpenH264) + AAC; WebM is AV1 (rav1e) + Opus. FFmpeg's
 //! libavformat writes the container and its native AAC / Opus encoders do
 //! the audio. Frames come in as BGRA; dimensions must be even (callers
 //! round the canvas, see `even_dimensions`).
@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use ffmpeg::ChannelLayout;
-use ffmpeg::format::Sample;
+use ffmpeg::format::{Pixel, Sample};
 use ffmpeg::format::sample::Type as SampleType;
 
 use crate::{MediaError, Result, ffmpeg, init};
@@ -99,7 +99,49 @@ pub struct EncoderConfig {
     pub audio_sample_rate: Option<u32>,
 }
 
+impl EncoderConfig {
+    fn h264_bitrate(&self) -> u32 {
+        let fps = self.fps.0 as f64 / self.fps.1 as f64;
+        ((self.quality.bits_per_pixel() * self.width as f64 * self.height as f64 * fps) as u32).max(200_000)
+    }
+}
+
+/// Opens the hardware H.264 encoder. None where there isn't one or it
+/// can't do this size (opening encodes a test frame).
+fn hardware_h264(config: &EncoderConfig, key_interval: u64, global_header: bool) -> Option<VideoCodec> {
+    let codec = ffmpeg::encoder::find_by_name("h264_videotoolbox")?;
+    let mut context = ffmpeg::codec::context::Context::new_with_codec(codec);
+    if global_header {
+        context.set_flags(ffmpeg::codec::Flags::GLOBAL_HEADER);
+    }
+    let mut encoder = context.encoder().video().ok()?;
+    encoder.set_width(config.width);
+    encoder.set_height(config.height);
+    encoder.set_format(Pixel::YUV420P);
+    encoder.set_time_base((config.fps.1 as i32, config.fps.0 as i32));
+    encoder.set_frame_rate(Some((config.fps.0 as i32, config.fps.1 as i32)));
+    encoder.set_bit_rate(config.h264_bitrate() as usize);
+    encoder.set_gop(key_interval as u32);
+    let mut options = ffmpeg::Dictionary::new();
+    options.set("profile", "high");
+    match encoder.open_with(options) {
+        Ok(encoder) => {
+            let frame = ffmpeg::frame::Video::new(Pixel::YUV420P, config.width, config.height);
+            Some(VideoCodec::Hardware { encoder, frame })
+        }
+        Err(error) => {
+            log::info!("no hardware H.264 encoder ({error}); encoding in software");
+            None
+        }
+    }
+}
+
 enum VideoCodec {
+    /// The Mac's hardware H.264 encoder, through FFmpeg.
+    Hardware {
+        encoder: ffmpeg::encoder::Video,
+        frame: ffmpeg::frame::Video,
+    },
     H264 {
         encoder: Box<openh264::encoder::Encoder>,
     },
@@ -152,12 +194,14 @@ impl Encoder {
 
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
         let key_interval = (fps * 2.0).round().max(1.0) as u64;
+        let hardware = if config.format == ExportFormat::Mp4 && crate::hardware_enabled() { hardware_h264(&config, key_interval, global_header) } else { None };
         let video = match config.format {
+            ExportFormat::Mp4 if hardware.is_some() => hardware.expect("checked"),
             ExportFormat::Mp4 => {
                 use openh264::encoder::{BitRate, Complexity, EncoderConfig as H264Config, FrameRate, IntraFramePeriod, RateControlMode, UsageType};
-                let bitrate = (config.quality.bits_per_pixel() * config.width as f64 * config.height as f64 * fps) as u32;
+                let bitrate = config.h264_bitrate();
                 let h264 = H264Config::new()
-                    .bitrate(BitRate::from_bps(bitrate.max(200_000)))
+                    .bitrate(BitRate::from_bps(bitrate))
                     .max_frame_rate(FrameRate::from_hz(fps as f32))
                     .rate_control_mode(RateControlMode::Bitrate)
                     .usage_type(UsageType::CameraVideoRealTime)
@@ -236,10 +280,19 @@ impl Encoder {
             finished: false,
             timings: Default::default(),
         };
-        if let VideoCodec::Av1 { context } = &encoder.video {
-            let header = context.container_sequence_header();
-            encoder.set_extradata(&header);
-            encoder.write_header()?;
+        match &encoder.video {
+            VideoCodec::Av1 { context } => {
+                let header = context.container_sequence_header();
+                encoder.set_extradata(&header);
+                encoder.write_header()?;
+            }
+            VideoCodec::Hardware { encoder: codec, .. } => {
+                let mut stream = encoder.output.stream_mut(encoder.video_stream).expect("video stream");
+                stream.set_parameters(codec);
+                encoder.write_header()?;
+            }
+            // Written with the first frame, which carries the SPS and PPS.
+            VideoCodec::H264 { .. } => {}
         }
         Ok(encoder)
     }
@@ -340,6 +393,25 @@ impl Encoder {
         let index = self.frames_in as i64;
         self.frames_in += 1;
         match &mut self.video {
+            VideoCodec::Hardware { encoder, frame } => {
+                // The encoder may still hold the last frame's buffers.
+                let status = unsafe { ffmpeg::ffi::av_frame_make_writable(frame.as_mut_ptr()) };
+                if status < 0 {
+                    return Err(ffmpeg::Error::from(status).into());
+                }
+                let (cw, _) = chroma_size(width as usize, height as usize);
+                for (plane, (data, row)) in [(&self.planes.0, width as usize), (&self.planes.1, cw), (&self.planes.2, cw)].into_iter().enumerate() {
+                    let stride = frame.stride(plane);
+                    for (out, source) in frame.data_mut(plane).chunks_mut(stride).zip(data.chunks(row)) {
+                        out[..row].copy_from_slice(source);
+                    }
+                }
+                frame.set_pts(Some(index));
+                let start = std::time::Instant::now();
+                encoder.send_frame(frame)?;
+                self.timings[2] += start.elapsed();
+                self.drain_hardware()
+            }
             VideoCodec::H264 { encoder } => {
                 let (cw, _) = chroma_size(width as usize, height as usize);
                 let slices = openh264::formats::YUVSlices::new(
@@ -373,6 +445,24 @@ impl Encoder {
                 frame.planes[2].copy_from_raw_u8(&self.planes.2, cw, 1);
                 context.send_frame(frame).map_err(encode_err)?;
                 self.drain_av1()
+            }
+        }
+    }
+
+    fn drain_hardware(&mut self) -> Result<()> {
+        let VideoCodec::Hardware { encoder, .. } = &mut self.video else { return Ok(()) };
+        let mut packet = ffmpeg::Packet::empty();
+        loop {
+            match encoder.receive_packet(&mut packet) {
+                Ok(()) => {
+                    packet.set_stream(self.video_stream);
+                    let stream_time_base = self.output.stream(self.video_stream).expect("video stream").time_base();
+                    packet.rescale_ts(self.video_time_base, stream_time_base);
+                    packet.write_interleaved(&mut self.output)?;
+                }
+                Err(ffmpeg::Error::Eof) => return Ok(()),
+                Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::util::error::EAGAIN => return Ok(()),
+                Err(error) => return Err(error.into()),
             }
         }
     }
@@ -437,7 +527,11 @@ impl Encoder {
             context.flush();
             self.drain_av1()?;
         }
-        if !self.header_written {
+        if let VideoCodec::Hardware { encoder, .. } = &mut self.video {
+            encoder.send_eof()?;
+            self.drain_hardware()?;
+        }
+        if !self.header_written || self.frames_in == 0 {
             return Err(MediaError::Encode("no frames were encoded".into()));
         }
         if let Some(audio) = self.audio.as_mut() {

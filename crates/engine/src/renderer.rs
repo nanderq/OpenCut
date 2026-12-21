@@ -2,6 +2,7 @@
 //! renderer-manager.ts`, `services/renderer/gpu-renderer.ts`) and reads them
 //! back for the preview and the encoder.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use compositor::Compositor;
@@ -67,12 +68,12 @@ impl Renderer {
         let (width, height) = content.size();
         let format = self.context.texture_format();
         let bgra_target = format == wgpu::TextureFormat::Bgra8Unorm;
-        let bytes: Vec<u8> = match content {
+        let bytes: Cow<[u8]> = match content {
             TextureContent::Frame(frame) => {
                 if bgra_target {
-                    frame.bgra.clone()
+                    Cow::Borrowed(&frame.bgra)
                 } else {
-                    frame.to_rgba()
+                    Cow::Owned(frame.to_rgba())
                 }
             }
             TextureContent::Pixmap(pixmap) => {
@@ -88,7 +89,7 @@ impl Renderer {
                         out.extend_from_slice(&[r, g, b, a]);
                     }
                 }
-                out
+                Cow::Owned(out)
             }
         };
         let reuse = self.textures.get(id).filter(|(_, w, h)| (*w, *h) == (width, height)).map(|(t, _, _)| t.clone());
@@ -141,6 +142,7 @@ impl Renderer {
         let t3 = std::time::Instant::now();
         let frame = self.read_back(&texture, width, height);
         let t4 = std::time::Instant::now();
+        self.cache.finish_render(project, time);
         self.stats.frames += 1;
         self.stats.build += t1 - t0;
         self.stats.upload += t2 - t1;

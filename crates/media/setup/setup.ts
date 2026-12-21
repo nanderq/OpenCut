@@ -122,6 +122,9 @@ function configureFlags(target: Platform, host: Platform): string[] {
       // Found through the app's rpath: beside it in development, in the
       // bundle's Frameworks when shipped.
       flags.push("--install-name-dir=@rpath", `--extra-cflags=${machine}`, `--extra-ldflags=${machine}`);
+      // The Mac's hardware video decoder and encoder. A system framework,
+      // but --disable-autodetect turns it off along with everything else.
+      flags.push("--enable-videotoolbox");
       if (cross) flags.push("--enable-cross-compile", "--target-os=darwin", `--arch=${target.arch}`);
       break;
     }
