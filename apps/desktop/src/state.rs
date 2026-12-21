@@ -3,7 +3,7 @@
 //! `editor::timeline`, every change is recorded for undo, and the preview
 //! and audio are told about it.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1167,6 +1167,11 @@ impl Editor {
         let sources = self.audio.clone();
         let project = self.snapshot.clone();
         let dir = self.project_dir();
+        // Playing calls this too, usually with everything there already.
+        let drawn: HashSet<String> = self.waveforms.keys().cloned().collect();
+        if self.project.media.iter().all(|asset| !asset.has_audio || drawn.contains(&asset.id)) {
+            return;
+        }
         let task = cx.spawn(async move |this, cx| {
             let peaks = cx
                 .background_executor()
@@ -1175,6 +1180,7 @@ impl Editor {
                     project
                         .media
                         .iter()
+                        .filter(|asset| !drawn.contains(&asset.id))
                         .filter_map(|asset| sources.get(&asset.id).map(|buffer| (asset.id.clone(), Arc::new(buffer.peaks((buffer.duration() * 50.0).ceil() as usize)))))
                         .collect::<Vec<_>>()
                 })

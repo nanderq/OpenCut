@@ -13,5 +13,7 @@ ffmpeg-next = { version = "8", default-features = false, features = ["codec", "f
 image = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
+memmap2 = "0.9"
+tempfile = "3"
 openh264 = { version = "0.9", default-features = false, features = ["source"] }
 rav1e = { version = "0.8", default-features = false, features = ["threading"] }

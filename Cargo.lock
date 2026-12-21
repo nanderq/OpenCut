@@ -4436,8 +4436,10 @@ dependencies = [
  "ffmpeg-next",
  "image",
  "log",
+ "memmap2",
  "openh264",
  "rav1e",
+ "tempfile",
  "thiserror 2.0.19",
 ]
 

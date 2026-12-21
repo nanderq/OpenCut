@@ -222,6 +222,23 @@ drawing, without text shaping or the GPU), release build on an M1:
 
 `cargo test --release -p opencut-desktop draw_times -- --ignored --nocapture`
 
+### Sound kept on disk
+
+Every imported file's sound is decoded whole, which held 1.4 GB in memory per
+hour. Anything over about 20s now goes to an unnamed temporary file that is
+memory-mapped (`crates/media/src/audio.rs`); the samples are the same. It
+takes that much free disk space while the project is open, and falls back to
+memory without it. One hour of AAC (`audio_bench`, M1): peak memory 1498 MB
+before, 124 MB after; decoding 1.8s before, 1.9s after.
+
+Pressing play no longer works out every waveform again, and two loads at once
+no longer decode a file twice.
+
+### Tried without a gain
+
+Full link-time optimisation with one codegen unit: same speed within noise in
+`bench` and `draw_times`, a 30% smaller binary, 5 minutes to build.
+
 ## Desktop changes to the shared crates
 
 - `gpu`: no wgpu debug/validation flags on native builds — the Vulkan loader

@@ -151,6 +151,8 @@ impl MediaCache {
 #[derive(Clone, Default)]
 pub struct AudioSources {
     inner: Arc<Mutex<AudioSourcesInner>>,
+    /// Held while loading, so two loads at once don't decode a file twice.
+    loading: Arc<Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -171,6 +173,7 @@ impl AudioSources {
     /// Decodes the audio of every asset that has some and isn't loaded yet.
     /// Blocking; call off the UI thread.
     pub fn load_project(&self, project: &Project, project_dir: Option<&Path>) {
+        let _loading = self.loading.lock().unwrap_or_else(|e| e.into_inner());
         for asset in &project.media {
             if !asset.has_audio {
                 continue;

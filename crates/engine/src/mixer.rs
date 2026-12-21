@@ -203,7 +203,7 @@ mod tests {
             })
             .collect();
         let sources = AudioSources::new();
-        sources.insert("tone", Arc::new(AudioBuffer { sample_rate: sr, samples }));
+        sources.insert("tone", Arc::new(AudioBuffer::new(sr, samples)));
         let mut element = Element::new(
             "tone",
             secs(1.0),
