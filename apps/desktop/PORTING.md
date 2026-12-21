@@ -175,6 +175,25 @@ the video layer plus the 8 MB readback) and H.264 encoding sharing the same
 four cores; on a machine with a real GPU the composite takes about a
 millisecond. Not measured on real GPU hardware.
 
+### All of the later changes together
+
+Commit `37491b39` against everything below it, both built and run in one
+session on an M1 (8 cores, screen locked), two runs each:
+
+| | before | after |
+| --- | --- | --- |
+| Longest wait at a cut, 4K | 1754-1835 ms | 32-34 ms |
+| Longest wait at a cut, 1080p | 385-402 ms | 15-16 ms |
+| App CPU playing 4K, window not drawn | 304% | 19% |
+| App memory, 4K over five cuts | 2408 MB | 1010 MB |
+| The same plus an imported hour of sound | 3837 MB | 1103 MB |
+| UI thread per playback frame, 300 clips | 17.5 ms | 1.8 ms |
+| UI thread per playback frame, 1 clip | 3.2 ms | 0.7 ms |
+| Export 1080p from 4K | 42-47 fps | 61-62 fps |
+| Export 1080p from 1080p | 88-131 fps | 146 fps |
+| Tight-loop 4K preview renders (worse) | 12 ms | 19-20 ms |
+| Keeps the Mac awake when idle | yes | no |
+
 ### Decoding ahead, and the Mac's video engine
 
 The figures above come from a machine without a GPU, which hid two problems
@@ -217,7 +236,7 @@ drawing, without text shaping or the GPU), release build on an M1:
 
 | | before | after |
 | --- | --- | --- |
-| A playback frame, 1 clip | 5.6 ms | 0.7 ms |
+| A playback frame, 1 clip | 3.2 ms | 0.7 ms |
 | A playback frame, 300 clips in view | 18.9 ms | 1.8 ms |
 
 `cargo test --release -p opencut-desktop draw_times -- --ignored --nocapture`
