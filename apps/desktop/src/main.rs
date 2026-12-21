@@ -9,6 +9,7 @@ use gpui::{App, AppContext, Application, Bounds, SharedString, TitlebarOptions, 
 
 mod components;
 mod mcp;
+mod media_library;
 mod playback;
 mod preview_worker;
 mod state;
@@ -42,7 +43,7 @@ fn main() {
     let project_arg = args.iter().find(|p| p.extension().is_some_and(|e| e == storage::EXTENSION)).cloned();
     let media_args: Vec<PathBuf> = args.iter().filter(|p| p.extension().is_none_or(|e| e != storage::EXTENSION)).cloned().collect();
 
-    Application::new().run(move |cx: &mut App| {
+    Application::new().with_assets(ui::icons::Assets).run(move |cx: &mut App| {
         ui::bind_keys(cx);
         let bounds = Bounds::centered(None, size(px(1600.), px(1000.)), cx);
         cx.open_window(

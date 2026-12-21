@@ -48,11 +48,19 @@ see "How it was verified" at the end).
 - [x] Remove media (and its elements)
 - [x] Add to timeline: + button, double-click, or drag onto a track
 - [x] Drag and drop files from the OS onto the window
+- [x] Import folders (picker, drag-and-drop, command line, MCP): walked recursively for media and subtitle files, hidden entries skipped; media already in the library is skipped; files are probed in parallel and added as one undo step, with progress and a summary of failures (`media_library.rs` tests)
+- [x] Sort by date added, name (natural: "clip 2" before "clip 10"), type, duration or file size, ascending or descending; filter by type with counts; search by name (`media_library.rs` tests)
+- [x] List and grid views (`views/assets.tsx`); view, sort and filter are remembered between runs
+- [x] Right-click menu on media: add at playhead, show in Finder / file manager, remove
 - [x] Waveforms on audio clips
 - [-] Paste media from the system clipboard — browser API; file import and drag-and-drop cover it
 
 ### Timeline (`timeline/`, `commands/timeline/`, `ripple/`, `selection/`, `clipboard/`)
-- [x] Tracks: main, overlays (video/text/graphic/effect), audio; placement rules and auto-created tracks
+- [x] Premiere-style tracks (desktop change): V1 (the main track) and up above a divider, A1 and down below; every scene keeps at least V1–V3 and A1–A3 and empty tracks stay; any visual clip (video, image, text, graphic, adjustment) goes on any video track; clips can start anywhere on V1 (the web's "main track starts at zero" rule is dropped). Placement fills V1 up for footage, V2 up for titles and graphics, A1 down for sound (`timeline.rs` tests)
+- [x] Track headers: V/A labels, lock, eye (video) or mute/solo (audio); right-click to add tracks above/below or delete one; + Video / + Audio track buttons; S/M/L track heights
+- [x] Linked clips: a video with sound goes on the timeline as picture on a video track and sound on an audio track, linked. Selecting, moving (sound stays on its audio track while the picture changes video track), trimming, splitting, duplicating, pasting and deleting act on the pair; Alt+click selects one side; Linked selection toggle; Ctrl+L links/unlinks; "Extract audio" makes a linked clip and "Recover" removes it. Stored as `linkId` on elements (`timeline.rs` tests, and over MCP in the running app)
+- [x] Tools: Selection (V) and Razor (C, snaps to the playhead and edges)
+- [x] Locked tracks can't be selected, edited, split or placed on
 - [x] Track mute / hide
 - [x] Drag elements in time and between tracks, group move, new track when dropped between tracks or on an incompatible one
 - [x] Trim both edges (limited by source and neighbours)
@@ -68,6 +76,9 @@ see "How it was verified" at the end).
 - [x] Mute / hide selected elements
 - [x] Extract / recover source audio
 - [~] Keyframes on the timeline: shown on selected clips, click to select and seek, Delete removes; dragging keyframes to retime and the graph editor aren't ported
+
+### Icons
+- [x] SVG icons from Hugeicons (the web editor's set) plus the web's own ripple icon, embedded in the binary (`assets/icons/`, `src/ui/icons.rs`) and tinted with the theme; no Unicode glyphs as icons
 
 ### Keyboard shortcuts (`actions/definitions.ts`)
 - [x] space/k, j/l, ←/→, shift+←/→, home/enter, end
@@ -134,6 +145,8 @@ see "How it was verified" at the end).
 - [x] **Transitions** between adjacent clips on a track: cross-dissolve, dip to black, wipe left/right, slide left/right; centred on the cut, with audio crossfade; Transitions tab, properties section, timeline markers; dropped when the clips separate (render test for every kind, mixer test)
 - [x] **Connect to Claude Code** (Settings tab): starts an MCP server inside the app (streamable HTTP on 127.0.0.1, bearer token in `mcp.json` with mode 600, browser `Origin` requests refused) and runs `claude mcp add --scope user --transport http opencut … --header "Authorization: Bearer …"`. 19 tools: project summary, import, add media/text, update element, keyframes, trim, split, delete, transitions, settings, seek/play/pause, undo/redo, save, render a frame as an image, export (optionally waiting) and export status. Verified with a stand-in `claude` on PATH (records the exact command) and by building, rendering and exporting a project over HTTP.
 - [x] **Performance**: see below.
+- [~] **Simple / Advanced editing** (header switch, remembered in `edit-mode.json`). Simple hides the razor tool, split-left/right, duplicate, bookmarks, ripple, linked selection, track adding and heights, track lock/solo (unless in use), frame stepping, the grid, the Effects/Adjust/Settings tabs, and the blending, masks, effects and keyframe sections. Keyframe diamonds show only on properties that are already animated. Builds, passes clippy and tests, and launches; not yet checked by eye.
+- [~] **Motion and a calmer layout** (`ui/motion.rs`): menus, dialogs, tooltips, tab contents and the properties panel fade and rise in; the mode switch's thumb slides; toolbar zoom and Fit animate; the status bar is now a toast that rises in and fades out after a few seconds. File commands moved into a File menu, toolbars use ghost icon buttons with tooltips, and the panels are rounded cards. GPUI only animates an element as it appears, so hover states still change instantly.
 
 ### Not ported (web-only)
 - [-] Auth, blog, changelog, landing, roadmap, sponsors, feedback, sitemap

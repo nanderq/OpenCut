@@ -3,6 +3,7 @@
 use gpui::{AnyElement, Div, ElementId, Hsla, SharedString, Stateful, Window, div, prelude::*, px};
 
 use crate::theme::ActiveTheme;
+use super::icons::Icon;
 
 fn styled_button(id: impl Into<ElementId>, label: impl Into<SharedString>, bg: Hsla, fg: Hsla, hover: Hsla) -> Stateful<Div> {
     div()
@@ -11,9 +12,9 @@ fn styled_button(id: impl Into<ElementId>, label: impl Into<SharedString>, bg: H
         .items_center()
         .justify_center()
         .gap(px(4.))
-        .h(px(24.))
-        .px(px(8.))
-        .rounded(px(4.))
+        .h(px(26.))
+        .px(px(9.))
+        .rounded(px(6.))
         .text_xs()
         .bg(bg)
         .text_color(fg)
@@ -36,10 +37,6 @@ pub(crate) fn primary_button(id: impl Into<ElementId>, label: impl Into<SharedSt
 /// A toggle-like button that shows `active`.
 pub(crate) fn toggle_button(id: impl Into<ElementId>, label: impl Into<SharedString>, active: bool, window: &Window) -> Stateful<Div> {
     if active { primary_button(id, label, window) } else { button(id, label, window) }
-}
-
-pub(crate) fn icon_button(id: impl Into<ElementId>, glyph: impl Into<SharedString>, active: bool, window: &Window) -> Stateful<Div> {
-    toggle_button(id, glyph, active, window).w(px(26.)).px(px(0.))
 }
 
 pub(crate) fn section(title: impl Into<SharedString>, window: &Window) -> Div {
@@ -75,9 +72,9 @@ pub(crate) enum KeyState {
 pub(crate) fn keyframe_toggle(id: impl Into<ElementId>, state: KeyState, window: &Window) -> Stateful<Div> {
     let colors = window.theme().colors;
     let (glyph, color) = match state {
-        KeyState::Static => ("◇", colors.muted_foreground),
-        KeyState::Animated => ("◈", colors.chart_2),
-        KeyState::OnKey => ("◆", colors.chart_1),
+        KeyState::Static => (Icon::Keyframe, colors.muted_foreground),
+        KeyState::Animated => (Icon::Keyframe, colors.chart_2),
+        KeyState::OnKey => (Icon::KeyframeFilled, colors.chart_1),
     };
     div()
         .id(id)
@@ -88,11 +85,9 @@ pub(crate) fn keyframe_toggle(id: impl Into<ElementId>, state: KeyState, window:
         .justify_center()
         .flex_none()
         .rounded(px(3.))
-        .text_size(px(12.))
-        .text_color(color)
         .cursor_pointer()
         .hover(move |style| style.bg(colors.accent))
-        .child(glyph)
+        .child(super::icons::icon(glyph, 13.0, color))
 }
 
 pub(crate) fn color_swatch(id: impl Into<ElementId>, color: Hsla, selected: bool, window: &Window) -> Stateful<Div> {

@@ -188,10 +188,9 @@ fn opacity_and_blend_modes() {
     );
     graphic.visual_mut().unwrap().transform.scale_x = 4.0;
     graphic.visual_mut().unwrap().transform.scale_y = 4.0;
-    insert_element(project.tracks_mut(), graphic.clone(), Placement::FirstAvailable);
+    let track = insert_element(project.tracks_mut(), graphic.clone(), Placement::FirstAvailable).unwrap();
     let mut renderer = renderer();
     let opaque = renderer.render(&project, secs(0.5), 32, 32).unwrap().pixel(16, 16);
-    let track = project.tracks().overlay[0].id.clone();
     let element = project.tracks_mut().element_mut(&track, &graphic.id).unwrap();
     element.visual_mut().unwrap().opacity = 0.5;
     let half = renderer.render(&project, secs(0.5), 32, 32).unwrap().pixel(16, 16);

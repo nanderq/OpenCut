@@ -12,8 +12,9 @@ use gpui::{
     Window, canvas, div, fill, img, point, prelude::*, px, size,
 };
 
-use super::Workspace;
-use super::widgets::{icon_button, timecode, toggle_button};
+use super::{Workspace, motion};
+use super::icons::{self, Icon};
+use super::widgets::timecode;
 use crate::state::Editor;
 use crate::theme::ActiveTheme;
 
@@ -314,32 +315,53 @@ pub(super) fn render(this: &mut Workspace, window: &mut Window, cx: &mut Context
         })
         .child(overlay);
 
+    let advanced = this.mode.advanced();
+    let play = div()
+        .id("play")
+        .size(px(32.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(colors.primary)
+        .cursor_pointer()
+        .hover(|s| s.bg(colors.primary.opacity(0.88)))
+        // The icon swaps with a quick fade.
+        .child(motion::fade_in(icons::icon(if playing { Icon::Pause } else { Icon::Play }, 15.0, colors.primary_foreground), if playing { "play-icon-pause" } else { "play-icon-play" }, motion::FAST))
+        .tooltip(motion::tooltip("Play / pause (Space)"))
+        .on_click(cx.listener(|this, _, _, cx| this.editor.update(cx, |e, cx| e.toggle_play(cx))));
     let controls = div()
         .flex()
         .items_center()
         .gap(px(4.))
-        .h(px(36.))
-        .px(px(10.))
-        .border_t_1()
-        .border_color(colors.border)
-        .child(div().text_xs().font_family("monospace").w(px(150.)).child(format!("{time} / {total}")))
-        .child(div().flex_1())
-        .child(icon_button("goto-start", "|<", false, window).on_click(cx.listener(|this, _, _, cx| this.editor.update(cx, |e, cx| e.seek(editor::MediaTime::ZERO, cx)))))
-        .child(icon_button("frame-back", "◂", false, window).on_click(cx.listener(|this, _, _, cx| this.editor.update(cx, |e, cx| e.step_frames(-1, cx)))))
-        .child(icon_button("play", if playing { "||" } else { "▶" }, playing, window).on_click(cx.listener(|this, _, _, cx| this.editor.update(cx, |e, cx| e.toggle_play(cx)))))
-        .child(icon_button("frame-forward", "▸", false, window).on_click(cx.listener(|this, _, _, cx| this.editor.update(cx, |e, cx| e.step_frames(1, cx)))))
-        .child(icon_button("goto-end", ">|", false, window).on_click(cx.listener(|this, _, _, cx| {
+        .h(px(44.))
+        .px(px(12.))
+        .child(div().flex_1().flex().child(div().text_xs().font_family("monospace").child(time).child(div().text_color(colors.muted_foreground).child(format!(" / {total}"))).flex()))
+        .child(icons::tool_button("goto-start", Icon::SkipStart, "Go to start (Home)", false, window).on_click(cx.listener(|this, _, _, cx| this.editor.update(cx, |e, cx| e.seek(editor::MediaTime::ZERO, cx)))))
+        .when(advanced, |d| d.child(icons::tool_button("frame-back", Icon::FrameBack, "Previous frame (←)", false, window).on_click(cx.listener(|this, _, _, cx| this.editor.update(cx, |e, cx| e.step_frames(-1, cx))))))
+        .child(div().mx(px(4.)).child(play))
+        .when(advanced, |d| d.child(icons::tool_button("frame-forward", Icon::FrameForward, "Next frame (→)", false, window).on_click(cx.listener(|this, _, _, cx| this.editor.update(cx, |e, cx| e.step_frames(1, cx))))))
+        .child(icons::tool_button("goto-end", Icon::SkipEnd, "Go to end (End)", false, window).on_click(cx.listener(|this, _, _, cx| {
             this.editor.update(cx, |e, cx| {
                 let end = e.duration();
                 e.seek(end, cx)
             })
         })))
-        .child(div().flex_1())
-        .child(toggle_button("grid", "Grid", grid, window).on_click(cx.listener(|this, _, _, cx| {
-            this.preview.grid = !this.preview.grid;
-            cx.notify();
-        })))
-        .child(div().text_xs().text_color(colors.muted_foreground).child(format!("{}×{}", canvas_size.width, canvas_size.height)));
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(6.))
+                .when(advanced, |d| {
+                    d.child(icons::tool_button("grid", Icon::Guides, "Rule-of-thirds grid", grid, window).on_click(cx.listener(|this, _, _, cx| {
+                        this.preview.grid = !this.preview.grid;
+                        cx.notify();
+                    })))
+                    .child(div().text_xs().text_color(colors.muted_foreground).child(format!("{}×{}", canvas_size.width, canvas_size.height)))
+                }),
+        );
 
     div()
         .id("preview-panel")
@@ -347,7 +369,9 @@ pub(super) fn render(this: &mut Workspace, window: &mut Window, cx: &mut Context
         .min_w(px(0.))
         .flex()
         .flex_col()
-        .bg(colors.background)
+        .rounded(px(10.))
+        .overflow_hidden()
+        .bg(colors.card)
         .child(picture)
         .child(controls)
         .into_any_element()

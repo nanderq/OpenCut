@@ -53,11 +53,18 @@ pub enum Placement {
     NewTrackAt(usize),
 }
 
-/// Inserts a new empty track of `track_type` at ordered index `index`
-/// (clamped into the section that type lives in). Returns its id.
+/// The kind of track an element type goes on: audio, or a (generic,
+/// Premiere-style) video track for everything visual.
+pub fn track_type_for(element_type: ElementType) -> TrackType {
+    if element_type == ElementType::Audio { TrackType::Audio } else { TrackType::Video }
+}
+
+/// Inserts a new empty track at ordered index `index` (clamped into the
+/// section that type lives in: video above the main track, audio below).
+/// Returns its id.
 pub fn insert_track(tracks: &mut SceneTracks, track_type: TrackType, index: usize) -> String {
-    let name = track_type.label().to_string();
-    let track = Track::new(track_type, name);
+    let track_type = if track_type == TrackType::Audio { TrackType::Audio } else { TrackType::Video };
+    let track = Track::new(track_type, track_type.label());
     let id = track.id.clone();
     if track_type == TrackType::Audio {
         let audio_index = index.saturating_sub(tracks.overlay.len() + 1).min(tracks.audio.len());
@@ -68,49 +75,44 @@ pub fn insert_track(tracks: &mut SceneTracks, track_type: TrackType, index: usiz
     id
 }
 
-/// Ordered index where a fresh track of this type goes by default: the top
-/// of the overlays, or the first audio slot below the main track.
+/// Ordered index where a fresh track of this type goes by default: above
+/// the top video track, or below the last audio track.
 pub fn default_new_track_index(tracks: &SceneTracks, track_type: TrackType) -> usize {
-    if track_type == TrackType::Audio { tracks.overlay.len() + 1 } else { 0 }
+    if track_type == TrackType::Audio { tracks.len() } else { 0 }
 }
 
-/// The main track's first element always starts at zero
-/// (`placement/main-track.ts`).
-pub fn enforce_main_track_start(tracks: &SceneTracks, track_id: &str, requested: MediaTime, exclude: &BTreeSet<String>) -> MediaTime {
-    if !tracks.is_main(track_id) {
-        return requested;
-    }
-    let earliest = tracks
-        .main
-        .elements
-        .iter()
-        .filter(|element| !exclude.contains(&element.id))
-        .map(|element| element.start_time)
-        .min();
-    match earliest {
-        None => MediaTime::ZERO,
-        Some(earliest) if requested <= earliest => MediaTime::ZERO,
-        _ => requested,
+/// Ordered track indices to try, in order, for an element of this type:
+/// A1 down for sound, V1 up for video and images, and V2 up (then V1) for
+/// titles, graphics and adjustment layers, so they land over the footage.
+fn search_order(tracks: &SceneTracks, element_type: ElementType) -> Vec<usize> {
+    let main = tracks.main_index();
+    match element_type {
+        ElementType::Audio => (main + 1..tracks.len()).collect(),
+        ElementType::Video | ElementType::Image => (0..=main).rev().collect(),
+        _ => (0..main).rev().chain(std::iter::once(main)).collect(),
     }
 }
 
 /// Places `element` on the timeline. Returns the track it landed on, or
-/// `None` if the requested track can't take it.
+/// `None` if the requested track can't take it (wrong kind, locked, or
+/// occupied).
 pub fn insert_element(tracks: &mut SceneTracks, mut element: Element, placement: Placement) -> Option<String> {
-    let track_type = TrackType::for_element(element.element_type());
+    let element_type = element.element_type();
+    let track_type = track_type_for(element_type);
     let none = BTreeSet::new();
     let track_id = match placement {
         Placement::Track(id) => {
             let track = tracks.track(&id)?;
-            if !track.accepts(element.element_type()) || !is_span_free(track, element.start_time, element.duration, &none) {
+            if track.is_locked() || !track.accepts(element_type) || !is_span_free(track, element.start_time, element.duration, &none) {
                 return None;
             }
             id
         }
         Placement::FirstAvailable => {
-            let found = tracks
-                .ordered()
-                .find(|track| track.track_type == track_type && is_span_free(track, element.start_time, element.duration, &none))
+            let found = search_order(tracks, element_type)
+                .into_iter()
+                .filter_map(|index| tracks.track_at(index))
+                .find(|track| !track.is_locked() && track.accepts(element_type) && is_span_free(track, element.start_time, element.duration, &none))
                 .map(|track| track.id.clone());
             match found {
                 Some(id) => id,
@@ -119,11 +121,160 @@ pub fn insert_element(tracks: &mut SceneTracks, mut element: Element, placement:
         }
         Placement::NewTrackAt(index) => insert_track(tracks, track_type, index),
     };
-    element.start_time = enforce_main_track_start(tracks, &track_id, element.start_time, &none);
+    element.start_time = element.start_time.max(MediaTime::ZERO);
     let track = tracks.track_mut(&track_id)?;
     track.elements.push(element);
     track.elements.sort_by_key(|e| e.start_time);
     Some(track_id)
+}
+
+/// Places a video and its sound as a linked pair (Premiere's default when
+/// a clip with audio goes on the timeline). The picture goes on
+/// `video_placement`, the sound on `audio_track` when given and free, else
+/// the first free audio track from A1 down.
+pub fn insert_linked_pair(
+    tracks: &mut SceneTracks,
+    mut video: Element,
+    mut audio: Element,
+    video_placement: Placement,
+    audio_track: Option<String>,
+) -> Option<(ElementRef, ElementRef)> {
+    let link = new_id();
+    video.link_id = Some(link.clone());
+    audio.link_id = Some(link);
+    if let ElementKind::Video(data) = &mut video.kind {
+        data.is_source_audio_enabled = Some(false);
+    }
+    let (video_id, audio_id) = (video.id.clone(), audio.id.clone());
+    let video_track = insert_element(tracks, video, video_placement)?;
+    let audio_track = audio_track
+        .and_then(|id| insert_element(tracks, audio.clone(), Placement::Track(id)))
+        .or_else(|| insert_element(tracks, audio, Placement::FirstAvailable));
+    match audio_track {
+        Some(audio_track) => Some((ElementRef::new(video_track, video_id), ElementRef::new(audio_track, audio_id))),
+        None => {
+            // Undo the half-placed pair.
+            if let Some(track) = tracks.track_mut(&video_track) {
+                track.elements.retain(|e| e.id != video_id);
+            }
+            None
+        }
+    }
+}
+
+/// The audio half for a video element: same source span, as an audio clip.
+pub fn audio_for_video(element: &Element) -> Option<Element> {
+    let ElementKind::Video(video) = &element.kind else { return None };
+    let mut audio = Element::new(
+        element.name.clone(),
+        element.start_time,
+        element.duration,
+        ElementKind::Audio(AudioData {
+            source_type: AudioSourceType::Upload,
+            media_id: Some(video.media_id.clone()),
+            source_url: None,
+            volume: video.volume.unwrap_or(0.0),
+            muted: video.muted,
+            retime: video.retime,
+        }),
+    );
+    audio.trim_start = element.trim_start;
+    audio.trim_end = element.trim_end;
+    audio.source_duration = element.source_duration;
+    Some(audio)
+}
+
+// ---------------------------------------------------------------------------
+// Tracks and links
+// ---------------------------------------------------------------------------
+
+/// Adds an empty track of the given kind at an ordered index. Returns its id.
+pub fn add_track(tracks: &mut SceneTracks, audio: bool, index: usize) -> String {
+    insert_track(tracks, if audio { TrackType::Audio } else { TrackType::Video }, index)
+}
+
+/// Deletes a track and everything on it. The main track (V1) stays, and
+/// each section keeps at least one track.
+pub fn delete_track(tracks: &mut SceneTracks, track_id: &str) -> bool {
+    if tracks.is_main(track_id) {
+        return false;
+    }
+    let before = tracks.overlay.len() + tracks.audio.len();
+    if tracks.audio.iter().any(|t| t.id == track_id) {
+        if tracks.audio.len() <= 1 {
+            return false;
+        }
+        tracks.audio.retain(|t| t.id != track_id);
+    } else {
+        tracks.overlay.retain(|t| t.id != track_id);
+    }
+    before != tracks.overlay.len() + tracks.audio.len()
+}
+
+/// `refs` plus every element linked to one of them, skipping locked tracks.
+pub fn with_linked(tracks: &SceneTracks, refs: &[ElementRef]) -> Vec<ElementRef> {
+    let mut out: Vec<ElementRef> = Vec::new();
+    for r in refs {
+        if !out.contains(r) {
+            out.push(r.clone());
+        }
+        let Some(link) = tracks.element(&r.track_id, &r.element_id).and_then(|e| e.link_id.clone()) else { continue };
+        for (track_id, element_id) in tracks.linked(&link) {
+            let partner = ElementRef::new(track_id, element_id);
+            let locked = tracks.track(&partner.track_id).is_some_and(Track::is_locked);
+            if !locked && !out.contains(&partner) {
+                out.push(partner);
+            }
+        }
+    }
+    out
+}
+
+/// Links elements so they edit together. Needs two or more.
+pub fn link_elements(tracks: &mut SceneTracks, refs: &[ElementRef]) -> bool {
+    if refs.len() < 2 {
+        return false;
+    }
+    let link = new_id();
+    for r in refs {
+        if let Some(element) = tracks.element_mut(&r.track_id, &r.element_id) {
+            element.link_id = Some(link.clone());
+        }
+    }
+    true
+}
+
+/// Unlinks elements (and whatever they were linked to).
+pub fn unlink_elements(tracks: &mut SceneTracks, refs: &[ElementRef]) -> bool {
+    let mut changed = false;
+    for r in with_linked(tracks, refs) {
+        if let Some(element) = tracks.element_mut(&r.track_id, &r.element_id)
+            && element.link_id.take().is_some()
+        {
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Gives copied elements fresh link ids, keeping copies of linked
+/// elements linked to each other but not to the originals.
+fn relink_copies(tracks: &mut SceneTracks, created: &[ElementRef]) {
+    let mut fresh: BTreeMap<String, String> = BTreeMap::new();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for r in created {
+        if let Some(link) = tracks.element(&r.track_id, &r.element_id).and_then(|e| e.link_id.clone()) {
+            *counts.entry(link).or_default() += 1;
+        }
+    }
+    for r in created {
+        if let Some(element) = tracks.element_mut(&r.track_id, &r.element_id)
+            && let Some(link) = element.link_id.clone()
+        {
+            // A copy without its partners isn't linked to anything.
+            element.link_id = (counts[&link] > 1).then(|| fresh.entry(link).or_insert_with(new_id).clone());
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -162,7 +313,7 @@ pub fn delete_elements(tracks: &mut SceneTracks, refs: &[ElementRef], ripple: bo
             ripple_shift(tracks, &track_id, start, free_after);
         }
     }
-    tracks.remove_empty_tracks();
+    tracks.ensure_default_tracks();
 }
 
 /// How far elements after a removed span can move left without overlapping
@@ -201,7 +352,7 @@ pub enum RetainSide {
 pub fn elements_at_time(tracks: &SceneTracks, time: MediaTime) -> Vec<ElementRef> {
     tracks
         .all_elements()
-        .filter(|(_, element)| element.start_time < time && time < element.end_time())
+        .filter(|(track, element)| !track.is_locked() && element.start_time < time && time < element.end_time())
         .map(|(track, element)| ElementRef::new(&track.id, &element.id))
         .collect()
 }
@@ -210,6 +361,8 @@ pub fn elements_at_time(tracks: &SceneTracks, time: MediaTime) -> Vec<ElementRef
 /// right-hand parts that were created.
 pub fn split_elements(tracks: &mut SceneTracks, refs: &[ElementRef], time: MediaTime, retain: RetainSide) -> Vec<ElementRef> {
     let mut right_refs = Vec::new();
+    // Right halves of linked elements are linked to each other.
+    let mut right_links: BTreeMap<String, String> = BTreeMap::new();
     for r in refs {
         let Some(track) = tracks.track_mut(&r.track_id) else { continue };
         let Some(index) = track.elements.iter().position(|element| element.id == r.element_id) else { continue };
@@ -232,6 +385,7 @@ pub fn split_elements(tracks: &mut SceneTracks, refs: &[ElementRef], time: Media
 
         let mut right = element.clone();
         right.id = new_id();
+        right.link_id = element.link_id.as_ref().map(|link| right_links.entry(link.clone()).or_insert_with(new_id).clone());
         right.start_time = time;
         right.duration = element.duration - relative;
         right.trim_start = element.trim_start + left_source;
@@ -351,6 +505,28 @@ pub fn trim_element(tracks: &mut SceneTracks, r: &ElementRef, edge: Edge, to: Me
     true
 }
 
+/// Trims an element and moves the same edge of everything linked to it by
+/// the same amount, so a clip's picture and sound stay in sync.
+pub fn trim_linked(tracks: &mut SceneTracks, r: &ElementRef, edge: Edge, to: MediaTime, fps: FrameRate, ripple: bool) -> bool {
+    let edge_of = |tracks: &SceneTracks, r: &ElementRef| {
+        tracks.element(&r.track_id, &r.element_id).map(|e| if edge == Edge::Start { e.start_time } else { e.end_time() })
+    };
+    let Some(before) = edge_of(tracks, r) else { return false };
+    if !trim_element(tracks, r, edge, to, fps, ripple) {
+        return false;
+    }
+    let delta = edge_of(tracks, r).unwrap_or(before) - before;
+    for partner in with_linked(tracks, std::slice::from_ref(r)) {
+        if &partner == r {
+            continue;
+        }
+        if let Some(edge_time) = edge_of(tracks, &partner) {
+            trim_element(tracks, &partner, edge, edge_time + delta, fps, ripple);
+        }
+    }
+    true
+}
+
 // ---------------------------------------------------------------------------
 // Move
 // ---------------------------------------------------------------------------
@@ -373,6 +549,7 @@ pub struct MoveTarget {
 pub fn move_elements(tracks: &mut SceneTracks, refs: &[ElementRef], target: &MoveTarget, ripple: bool) -> Option<Vec<ElementRef>> {
     let anchor_index = tracks.index_of(&target.anchor.track_id)?;
     let anchor_type = tracks.find_element(&target.anchor.element_id)?.1.element_type();
+    let anchor_is_audio = anchor_type == ElementType::Audio;
     let moving: BTreeSet<String> = refs.iter().map(|r| r.element_id.clone()).collect();
     // Clamp the delta so nothing starts before zero.
     let earliest = refs
@@ -384,7 +561,7 @@ pub fn move_elements(tracks: &mut SceneTracks, refs: &[ElementRef], target: &Mov
 
     let mut new_track_id = None;
     if target.new_track {
-        new_track_id = Some(insert_track(tracks, TrackType::for_element(anchor_type), target.target_track_index));
+        new_track_id = Some(insert_track(tracks, track_type_for(anchor_type), target.target_track_index));
     }
     let anchor_index_now = tracks.index_of(&target.anchor.track_id)?;
     let shift_rows = target.target_track_index as isize - anchor_index as isize;
@@ -395,14 +572,16 @@ pub fn move_elements(tracks: &mut SceneTracks, refs: &[ElementRef], target: &Mov
         let Some(element) = tracks.element(&r.track_id, &r.element_id).cloned() else { continue };
         let destination = if let (Some(id), true) = (&new_track_id, r.track_id == target.anchor.track_id) {
             id.clone()
-        } else if target.new_track {
+        } else if target.new_track || (element.element_type() == ElementType::Audio) != anchor_is_audio {
+            // Linked partners in the other section (a clip's sound while
+            // its picture changes video track) keep their track.
             r.track_id.clone()
         } else {
             let from = tracks.index_of(&r.track_id)? as isize;
             let base = if r.track_id == target.anchor.track_id { anchor_index_now as isize } else { from };
             let to = (base + shift_rows).clamp(0, tracks.len() as isize - 1) as usize;
             match tracks.track_at(to) {
-                Some(track) if track.accepts(element.element_type()) => track.id.clone(),
+                Some(track) if track.accepts(element.element_type()) && !track.is_locked() => track.id.clone(),
                 _ => r.track_id.clone(),
             }
         };
@@ -442,8 +621,7 @@ pub fn move_elements(tracks: &mut SceneTracks, refs: &[ElementRef], target: &Mov
         }
     }
     let mut result = Vec::new();
-    for (_, destination, mut moved) in plan {
-        moved.start_time = enforce_main_track_start(tracks, &destination, moved.start_time, &moving);
+    for (_, destination, moved) in plan {
         result.push(ElementRef::new(&destination, &moved.id));
         if let Some(track) = tracks.track_mut(&destination) {
             track.elements.push(moved);
@@ -462,7 +640,7 @@ pub fn move_elements(tracks: &mut SceneTracks, refs: &[ElementRef], target: &Mov
             ripple_shift(tracks, &track_id, start, amount);
         }
     }
-    tracks.remove_empty_tracks();
+    tracks.ensure_default_tracks();
     Some(result)
 }
 
@@ -550,6 +728,7 @@ pub fn duplicate_elements(tracks: &mut SceneTracks, refs: &[ElementRef]) -> Vec<
             created.push(ElementRef::new(track_id, copy.id));
         }
     }
+    relink_copies(tracks, &created);
     created
 }
 
@@ -582,7 +761,7 @@ pub fn paste_elements(tracks: &mut SceneTracks, items: &[ClipboardItem], at: Med
     for item in items {
         let mut element = clone_fresh(&item.element);
         element.start_time = at + (item.element.start_time - earliest);
-        let preferred = tracks.track_at(item.track_index).filter(|t| t.track_type == item.track_type).map(|t| t.id.clone());
+        let preferred = tracks.track_at(item.track_index).filter(|t| t.accepts(item.element.element_type())).map(|t| t.id.clone());
         let placed = preferred
             .and_then(|id| insert_element(tracks, element.clone(), Placement::Track(id)))
             .or_else(|| insert_element(tracks, element.clone(), Placement::FirstAvailable));
@@ -590,6 +769,7 @@ pub fn paste_elements(tracks: &mut SceneTracks, items: &[ClipboardItem], at: Med
             created.push(ElementRef::new(track_id, element.id));
         }
     }
+    relink_copies(tracks, &created);
     created
 }
 
@@ -619,41 +799,47 @@ pub fn toggle_muted(tracks: &mut SceneTracks, refs: &[ElementRef]) {
     }
 }
 
-/// Extracts a video's sound to an audio track, or puts it back when it was
-/// extracted (`toggle-source-audio-separation.ts`).
+/// Extracts a video's sound to a linked clip on an audio track, or puts it
+/// back on the video, removing that clip (`toggle-source-audio-separation.ts`).
 pub fn toggle_source_audio(tracks: &mut SceneTracks, r: &ElementRef, media_has_audio: bool) -> bool {
     let Some(element) = tracks.element(&r.track_id, &r.element_id).cloned() else { return false };
     let ElementKind::Video(video) = &element.kind else { return false };
     if video.is_source_audio_enabled == Some(false) {
-        if let Some(ElementKind::Video(video)) = tracks.element_mut(&r.track_id, &r.element_id).map(|e| &mut e.kind) {
-            video.is_source_audio_enabled = Some(true);
+        let media_id = video.media_id.clone();
+        if let Some(link) = &element.link_id {
+            for (track_id, element_id) in tracks.linked(link) {
+                if let Some(track) = tracks.track_mut(&track_id) {
+                    track.elements.retain(|e| !(e.id == element_id && matches!(&e.kind, ElementKind::Audio(a) if a.media_id.as_deref() == Some(media_id.as_str()))));
+                }
+            }
+        }
+        if let Some(element) = tracks.element_mut(&r.track_id, &r.element_id) {
+            if let ElementKind::Video(video) = &mut element.kind {
+                video.is_source_audio_enabled = Some(true);
+            }
+            let link = element.link_id.clone();
+            if link.is_some_and(|link| tracks.linked(&link).len() < 2)
+                && let Some(element) = tracks.element_mut(&r.track_id, &r.element_id)
+            {
+                element.link_id = None;
+            }
         }
         return true;
     }
     if !media_has_audio || element.duration <= MediaTime::ZERO {
         return false;
     }
-    let mut audio = Element::new(
-        element.name.clone(),
-        element.start_time,
-        element.duration,
-        ElementKind::Audio(AudioData {
-            source_type: AudioSourceType::Upload,
-            media_id: Some(video.media_id.clone()),
-            source_url: None,
-            volume: video.volume.unwrap_or(0.0),
-            muted: video.muted,
-            retime: video.retime,
-        }),
-    );
-    audio.trim_start = element.trim_start;
-    audio.trim_end = element.trim_end;
-    audio.source_duration = element.source_duration;
+    let Some(mut audio) = audio_for_video(&element) else { return false };
+    let link = element.link_id.clone().unwrap_or_else(new_id);
+    audio.link_id = Some(link.clone());
     if insert_element(tracks, audio, Placement::FirstAvailable).is_none() {
         return false;
     }
-    if let Some(ElementKind::Video(video)) = tracks.element_mut(&r.track_id, &r.element_id).map(|e| &mut e.kind) {
-        video.is_source_audio_enabled = Some(false);
+    if let Some(element) = tracks.element_mut(&r.track_id, &r.element_id) {
+        element.link_id = Some(link);
+        if let ElementKind::Video(video) = &mut element.kind {
+            video.is_source_audio_enabled = Some(false);
+        }
     }
     true
 }
@@ -707,7 +893,7 @@ pub fn remove_media_elements(tracks: &mut SceneTracks, media_id: &str) {
     for track in tracks.ordered_mut() {
         track.elements.retain(|e| e.media_id() != Some(media_id));
     }
-    tracks.remove_empty_tracks();
+    tracks.ensure_default_tracks();
 }
 
 #[cfg(test)]
@@ -749,11 +935,125 @@ mod tests {
     }
 
     #[test]
-    fn main_track_first_element_starts_at_zero() {
+    fn clips_start_anywhere_on_v1() {
         let mut tracks = SceneTracks::default();
         let id = tracks.main.id.clone();
         insert_element(&mut tracks, video(3.0, 2.0, 10.0), Placement::Track(id)).unwrap();
-        assert_eq!(tracks.main.elements[0].start_time, MediaTime::ZERO);
+        assert_eq!(tracks.main.elements[0].start_time, secs(3.0));
+    }
+
+    #[test]
+    fn default_tracks_and_labels() {
+        let tracks = SceneTracks::default();
+        let labels: Vec<String> = tracks.ordered().map(|t| tracks.label(&t.id).unwrap()).collect();
+        assert_eq!(labels, ["V3", "V2", "V1", "A1", "A2", "A3"]);
+    }
+
+    #[test]
+    fn placement_order_follows_premiere() {
+        let mut tracks = SceneTracks::default();
+        // Footage goes on V1, titles over it on V2, sound on A1.
+        let v = insert_element(&mut tracks, video(0.0, 2.0, 2.0), Placement::FirstAvailable).unwrap();
+        let t = insert_element(&mut tracks, text(0.0, 2.0), Placement::FirstAvailable).unwrap();
+        assert_eq!(tracks.label(&v).unwrap(), "V1");
+        assert_eq!(tracks.label(&t).unwrap(), "V2");
+        // A second clip at the same time goes up to V2... which holds the
+        // title, so V3; a fourth needs a new track on top.
+        let v2 = insert_element(&mut tracks, video(0.0, 2.0, 2.0), Placement::FirstAvailable).unwrap();
+        assert_eq!(tracks.label(&v2).unwrap(), "V3");
+        let v3 = insert_element(&mut tracks, video(0.0, 2.0, 2.0), Placement::FirstAvailable).unwrap();
+        assert_eq!(tracks.label(&v3).unwrap(), "V4");
+        assert_eq!(tracks.index_of(&v3), Some(0));
+        // A text can sit on a video track.
+        assert!(tracks.track(&v).unwrap().accepts(ElementType::Text));
+        assert!(!tracks.track(&v).unwrap().accepts(ElementType::Audio));
+    }
+
+    #[test]
+    fn locked_tracks_are_skipped() {
+        let mut tracks = SceneTracks::default();
+        tracks.main.locked = Some(true);
+        let main = tracks.main.id.clone();
+        assert!(insert_element(&mut tracks, video(0.0, 1.0, 1.0), Placement::Track(main)).is_none());
+        let v = insert_element(&mut tracks, video(0.0, 1.0, 1.0), Placement::FirstAvailable).unwrap();
+        assert_eq!(tracks.label(&v).unwrap(), "V2");
+        tracks.main.elements.push(video(0.0, 1.0, 1.0));
+        assert_eq!(elements_at_time(&tracks, secs(0.5)).len(), 1, "locked V1 isn't split");
+    }
+
+    fn link(tracks: &SceneTracks, r: &ElementRef) -> String {
+        tracks.element(&r.track_id, &r.element_id).unwrap().link_id.clone().unwrap()
+    }
+
+    fn linked_pair(tracks: &mut SceneTracks, start: f64) -> (ElementRef, ElementRef) {
+        let v = video(start, 4.0, 10.0);
+        let a = audio_for_video(&v).unwrap();
+        insert_linked_pair(tracks, v, a, Placement::FirstAvailable, None).unwrap()
+    }
+
+    #[test]
+    fn linked_pair_edits_together() {
+        let mut tracks = SceneTracks::default();
+        let (v, a) = linked_pair(&mut tracks, 0.0);
+        assert_eq!(tracks.label(&v.track_id).unwrap(), "V1");
+        assert_eq!(tracks.label(&a.track_id).unwrap(), "A1");
+        assert!(!tracks.element(&v.track_id, &v.element_id).unwrap().has_audio(), "sound lives on the audio clip");
+        let group = with_linked(&tracks, std::slice::from_ref(&v));
+        assert_eq!(group.len(), 2);
+
+        // Trim the picture's end: the sound follows.
+        let fps = FrameRate::FPS_30;
+        assert!(trim_linked(&mut tracks, &v, Edge::End, secs(3.0), fps, false));
+        assert_eq!(tracks.element(&a.track_id, &a.element_id).unwrap().end_time(), secs(3.0));
+
+        // Move the picture up to V2: the sound moves in time but stays on A1.
+        let v2_index = tracks.main_index() - 1;
+        let target = MoveTarget { delta: secs(1.0), anchor: v.clone(), target_track_index: v2_index, new_track: false };
+        let moved = move_elements(&mut tracks, &group, &target, false).unwrap();
+        let moved_v = moved.iter().find(|r| r.element_id == v.element_id).unwrap();
+        let moved_a = moved.iter().find(|r| r.element_id == a.element_id).unwrap();
+        assert_eq!(tracks.label(&moved_v.track_id).unwrap(), "V2");
+        assert_eq!(tracks.label(&moved_a.track_id).unwrap(), "A1");
+        assert_eq!(tracks.element(&moved_a.track_id, &moved_a.element_id).unwrap().start_time, secs(1.0));
+
+        // Split both: right halves are linked to each other, not to the left.
+        let right = split_elements(&mut tracks, &moved, secs(2.0), RetainSide::Both);
+        assert_eq!(right.len(), 2);
+
+        assert_eq!(link(&tracks, &right[0]), link(&tracks, &right[1]));
+        assert_ne!(link(&tracks, &right[0]), link(&tracks, moved_v));
+        assert_eq!(with_linked(&tracks, &right[..1]).len(), 2);
+
+        // Duplicates are linked to each other only.
+        let copies = duplicate_elements(&mut tracks, &right);
+        assert_eq!(copies.len(), 2);
+        assert_eq!(link(&tracks, &copies[0]), link(&tracks, &copies[1]));
+        assert_ne!(link(&tracks, &copies[0]), link(&tracks, &right[0]));
+
+        // Unlink: each edits alone.
+        assert!(unlink_elements(&mut tracks, &right[..1]));
+        assert_eq!(with_linked(&tracks, &right[..1]).len(), 1);
+    }
+
+    #[test]
+    fn solo_and_track_management() {
+        let mut tracks = SceneTracks::default();
+        let a1 = tracks.audio[0].id.clone();
+        tracks.audio[1].solo = Some(true);
+        assert!(!tracks.is_audible(tracks.track(&a1).unwrap()));
+        assert!(tracks.is_audible(&tracks.audio[1]));
+        tracks.audio[1].solo = None;
+        assert!(tracks.is_audible(tracks.track(&a1).unwrap()));
+
+        let main = tracks.main.id.clone();
+        assert!(!delete_track(&mut tracks, &main));
+        let end = tracks.len();
+        let added = add_track(&mut tracks, true, end);
+        assert_eq!(tracks.label(&added).unwrap(), "A4");
+        assert!(delete_track(&mut tracks, &added));
+        let v2 = tracks.overlay[1].id.clone();
+        assert!(delete_track(&mut tracks, &v2));
+        assert_eq!(tracks.overlay.len(), 1);
     }
 
     #[test]
@@ -836,7 +1136,7 @@ mod tests {
         let target = MoveTarget { delta: secs(-3.0), anchor: r.clone(), target_track_index: t1_index, new_track: false };
         let moved = move_elements(&mut tracks, &[r], &target, false).unwrap();
         assert_eq!(moved[0].track_id, t1);
-        assert_eq!(tracks.overlay.len(), 1, "emptied track removed");
+        assert_eq!(tracks.overlay.len(), 3, "emptied track stays");
         assert_eq!(tracks.track(&t1).unwrap().elements[1].start_time, secs(2.0));
     }
 
@@ -887,9 +1187,12 @@ mod tests {
         insert_element(&mut tracks, a, Placement::Track(id.clone())).unwrap();
         let r = ElementRef::new(&id, &a_id);
         assert!(toggle_source_audio(&mut tracks, &r, true));
-        assert_eq!(tracks.audio.len(), 1);
+        assert_eq!(tracks.audio[0].elements.len(), 1);
         assert!(!tracks.main.elements[0].has_audio());
+        assert_eq!(with_linked(&tracks, std::slice::from_ref(&r)).len(), 2, "extracted audio is linked");
         assert!(toggle_source_audio(&mut tracks, &r, true));
         assert!(tracks.main.elements[0].has_audio());
+        assert!(tracks.audio[0].elements.is_empty(), "recovering removes the extracted clip");
+        assert!(tracks.main.elements[0].link_id.is_none());
     }
 }

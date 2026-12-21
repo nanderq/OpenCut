@@ -1,6 +1,9 @@
-//! The timeline (`timeline/components/`, `timeline/controllers/`): ruler,
-//! tracks and elements, with scrubbing, selection, drag-to-move (snapping,
-//! between tracks), trimming, zoom and scrolling.
+//! The timeline (`timeline/components/`, `timeline/controllers/`), laid out
+//! like Premiere Pro's: video tracks V1 (the main track) and up above a
+//! divider, audio tracks A1 and down below it, each with a header (lock,
+//! visibility or mute/solo). Clips can be scrubbed, selected (with their
+//! linked picture or sound), moved, trimmed, cut with the razor, zoomed and
+//! scrolled.
 
 use std::cell::Cell;
 use std::collections::BTreeSet;
@@ -8,29 +11,80 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use editor::timeline::{self as ops, Edge, ElementRef, MoveTarget};
-use editor::{Element, ElementKind, MediaTime, Project, TrackType, secs};
+use editor::{Element, ElementKind, MediaTime, Project, SceneTracks, Track, secs};
 use gpui::{
     AnyElement, Bounds, Context, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathBuilder, Pixels, Point,
     ScrollWheelEvent, SharedString, Window, canvas, div, fill, img, point, prelude::*, px, size,
 };
 
 use super::assets::DraggedMedia;
-use super::widgets::{icon_button, toggle_button};
+use super::icons::{self, Icon};
+use super::widgets::toggle_button;
 use super::{MenuEntry, Workspace};
 use crate::theme::ActiveTheme;
 
-pub(crate) const LABELS_WIDTH: f32 = 112.0;
+pub(crate) const LABELS_WIDTH: f32 = 150.0;
 pub(crate) const RULER_HEIGHT: f32 = 22.0;
-pub(crate) const TRACK_GAP: f32 = 6.0;
+pub(crate) const TRACK_GAP: f32 = 2.0;
+/// Space between V1 and A1.
+const DIVIDER: f32 = 10.0;
 const TOP_PADDING: f32 = 2.0;
 const EDGE_HANDLE: f32 = 6.0;
 
-pub(crate) fn track_height(track_type: TrackType) -> f32 {
-    match track_type {
-        TrackType::Video => 65.0,
-        TrackType::Audio => 50.0,
-        TrackType::Text | TrackType::Graphic | TrackType::Effect => 25.0,
+/// Editing tool (Premiere's Tools panel).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum Tool {
+    /// V: select, move and trim.
+    #[default]
+    Selection,
+    /// C: click a clip to cut it there.
+    Razor,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum TrackSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl TrackSize {
+    const ALL: [TrackSize; 3] = [TrackSize::Small, TrackSize::Medium, TrackSize::Large];
+
+    fn scale(self) -> f32 {
+        match self {
+            TrackSize::Small => 0.6,
+            TrackSize::Medium => 1.0,
+            TrackSize::Large => 1.7,
+        }
     }
+
+    fn label(self) -> &'static str {
+        match self {
+            TrackSize::Small => "S",
+            TrackSize::Medium => "M",
+            TrackSize::Large => "L",
+        }
+    }
+}
+
+pub(crate) fn track_height(track: &Track, size: TrackSize) -> f32 {
+    (if track.is_audio() { 44.0 } else { 52.0 }) * size.scale()
+}
+
+/// Each track row's top (from the first track, unscrolled) and height,
+/// with the V/A divider after the main track.
+fn layout(tracks: &SceneTracks, size: TrackSize) -> Vec<(f32, f32)> {
+    let main = tracks.main_index();
+    let mut top = 0.0;
+    let mut rows = Vec::with_capacity(tracks.len());
+    for (index, track) in tracks.ordered().enumerate() {
+        let height = track_height(track, size);
+        rows.push((top, height));
+        top += height + if index == main { DIVIDER } else { TRACK_GAP };
+    }
+    rows
 }
 
 #[derive(Clone)]
@@ -46,6 +100,8 @@ pub(crate) enum Drag {
 #[derive(Default)]
 pub(crate) struct TimelineState {
     pub drag: Option<Drag>,
+    pub tool: Tool,
+    pub size: TrackSize,
     pub scroll_y: f32,
     content: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub snap_line: Option<MediaTime>,
@@ -64,20 +120,18 @@ impl Geometry {
         secs(seconds.max(0.0))
     }
     /// Ordered track index under `y` (window coordinates), or the index a
-    /// new track would take above/below.
-    fn track_at(&self, y: Pixels, heights: &[f32]) -> (usize, bool) {
-        let mut top = RULER_HEIGHT + TOP_PADDING - self.scroll_y;
-        let local = f32::from(y - self.content.origin.y);
-        if local < top {
-            return (0, true);
-        }
-        for (index, height) in heights.iter().enumerate() {
+    /// new track would take when `y` is above, between or below the rows.
+    fn track_at(&self, y: Pixels, rows: &[(f32, f32)]) -> (usize, bool) {
+        let local = f32::from(y - self.content.origin.y) - (RULER_HEIGHT + TOP_PADDING) + self.scroll_y;
+        for (index, (top, height)) in rows.iter().enumerate() {
+            if local < *top {
+                return (index, true);
+            }
             if local < top + height {
                 return (index, false);
             }
-            top += height + TRACK_GAP;
         }
-        (heights.len(), true)
+        (rows.len(), true)
     }
 }
 
@@ -87,8 +141,8 @@ fn geometry(this: &Workspace, cx: &Context<Workspace>) -> Option<Geometry> {
     Some(Geometry { content, pps: editor.pixels_per_second(), scroll_x: editor.scroll_x, scroll_y: this.timeline.scroll_y })
 }
 
-fn heights(this: &Workspace, cx: &Context<Workspace>) -> Vec<f32> {
-    this.editor.read(cx).tracks().ordered().map(|t| track_height(t.track_type)).collect()
+fn rows(this: &Workspace, cx: &Context<Workspace>) -> Vec<(f32, f32)> {
+    layout(this.editor.read(cx).tracks(), this.timeline.size)
 }
 
 fn element_color(element: &Element, colors: &crate::theme::SemanticColors) -> Hsla {
@@ -134,11 +188,34 @@ fn on_background_down(this: &mut Workspace, event: &MouseDownEvent, window: &mut
 }
 
 fn on_element_down(this: &mut Workspace, r: &ElementRef, event: &MouseDownEvent, cx: &mut Context<Workspace>) {
+    if this.timeline.tool == Tool::Razor {
+        razor(this, r, event.position, cx);
+        cx.stop_propagation();
+        return;
+    }
     let additive = event.modifiers.shift || event.modifiers.control || event.modifiers.platform;
     let r = r.clone();
-    this.editor.update(cx, |editor, cx| editor.select(r.clone(), additive, cx));
+    let single = event.modifiers.alt;
+    this.editor.update(cx, |editor, cx| editor.select_clip(r.clone(), additive, single, cx));
     this.timeline.drag = Some(Drag::Press { element: r, start: event.position });
     cx.stop_propagation();
+}
+
+/// Razor tool: cut the clip (and its linked partners) under the mouse,
+/// snapping to the playhead and edges.
+fn razor(this: &mut Workspace, r: &ElementRef, position: Point<Pixels>, cx: &mut Context<Workspace>) {
+    let Some(g) = geometry(this, cx) else { return };
+    let mut time = g.time_at(position.x);
+    let editor = this.editor.read(cx);
+    if editor.snapping {
+        let exclude = BTreeSet::from([r.element_id.clone()]);
+        let points = ops::snap_points(editor.project.scene(), editor.playhead, &exclude);
+        if let Some(snapped) = ops::snap_time(time, &points, snap_threshold(g.pps)) {
+            time = snapped;
+        }
+    }
+    let r = r.clone();
+    this.editor.update(cx, |editor, cx| editor.razor(&r, time, cx));
 }
 
 fn on_edge_down(this: &mut Workspace, r: &ElementRef, edge: Edge, cx: &mut Context<Workspace>) {
@@ -187,10 +264,10 @@ pub(super) fn on_mouse_move(this: &mut Workspace, event: &MouseMoveEvent, _windo
                 delta = snapped_start - anchor_start;
                 this.timeline.snap_line = Some(line);
             }
-            let track_heights: Vec<f32> = origin.tracks().ordered().map(|t| track_height(t.track_type)).collect();
-            let (index, between) = g.track_at(event.position.y, &track_heights);
+            let track_rows = layout(origin.tracks(), this.timeline.size);
+            let (index, between) = g.track_at(event.position.y, &track_rows);
             let anchor_type = origin.tracks().find_element(&anchor.element_id).map(|(_, e)| e.element_type());
-            let compatible = origin.tracks().track_at(index).is_some_and(|t| anchor_type.is_some_and(|ty| t.accepts(ty)));
+            let compatible = origin.tracks().track_at(index).is_some_and(|t| !t.is_locked() && anchor_type.is_some_and(|ty| t.accepts(ty)));
             let target = MoveTarget { delta, anchor: anchor.clone(), target_track_index: index, new_track: between || !compatible };
             this.editor.update(cx, |editor, cx| {
                 editor.project = (*origin).clone();
@@ -227,16 +304,16 @@ pub(super) fn on_mouse_move(this: &mut Workspace, event: &MouseMoveEvent, _windo
         }
         Drag::BoxSelect { start, additive, .. } => {
             this.timeline.drag = Some(Drag::BoxSelect { start, current: event.position, additive });
-            let track_heights = heights(this, cx);
+            let track_rows = rows(this, cx);
             let (x0, x1) = (start.x.min(event.position.x), start.x.max(event.position.x));
             let (y0, y1) = (start.y.min(event.position.y), start.y.max(event.position.y));
             let (t0, t1) = (g.time_at(x0), g.time_at(x1));
-            let (first, _) = g.track_at(y0, &track_heights);
-            let (last, _) = g.track_at(y1, &track_heights);
+            let (first, _) = g.track_at(y0, &track_rows);
+            let (last, _) = g.track_at(y1, &track_rows);
             this.editor.update(cx, |editor, cx| {
                 let mut refs: Vec<ElementRef> = Vec::new();
                 for (index, track) in editor.tracks().ordered().enumerate() {
-                    if index < first || index > last {
+                    if index < first || index > last || track.is_locked() {
                         continue;
                     }
                     for element in &track.elements {
@@ -245,6 +322,7 @@ pub(super) fn on_mouse_move(this: &mut Workspace, event: &MouseMoveEvent, _windo
                         }
                     }
                 }
+                let mut refs = editor.with_linked(&refs);
                 if additive {
                     for r in std::mem::take(&mut editor.selection) {
                         if !refs.contains(&r) {
@@ -291,7 +369,7 @@ fn on_scroll(this: &mut Workspace, event: &ScrollWheelEvent, window: &mut Window
             cx.notify();
         });
     } else {
-        let total: f32 = heights(this, cx).iter().map(|h| h + TRACK_GAP).sum();
+        let total: f32 = rows(this, cx).last().map_or(0.0, |(top, height)| top + height + 40.0);
         this.timeline.scroll_y = (this.timeline.scroll_y - dy).clamp(0.0, (total - 120.0).max(0.0));
         cx.notify();
     }
@@ -302,7 +380,7 @@ fn on_drop_media(this: &mut Workspace, dragged: &DraggedMedia, window: &mut Wind
     let Some(g) = geometry(this, cx) else { return };
     let position = window.mouse_position();
     let time = g.time_at(position.x);
-    let (index, between) = g.track_at(position.y, &heights(this, cx));
+    let (index, between) = g.track_at(position.y, &rows(this, cx));
     let media_id = dragged.media_id.clone();
     this.editor.update(cx, |editor, cx| editor.drop_media(&media_id, time, (!between).then_some(index), cx));
 }
@@ -319,9 +397,34 @@ fn element_menu(this: &mut Workspace, r: &ElementRef, position: Point<Pixels>, c
         MenuEntry::new("Duplicate (Ctrl+D)", false, |this, _, cx| this.editor.update(cx, |e, cx| e.duplicate_selected(cx))),
         MenuEntry::new("Mute / unmute", false, |this, _, cx| this.editor.update(cx, |e, cx| e.toggle_selected_muted(cx))),
         MenuEntry::new("Show / hide", false, |this, _, cx| this.editor.update(cx, |e, cx| e.toggle_selected_hidden(cx))),
+        MenuEntry::new("Link / unlink (Ctrl+L)", false, |this, _, cx| this.editor.update(cx, |e, cx| e.toggle_link(cx))),
         MenuEntry::new("Extract / recover audio", false, |this, _, cx| this.editor.update(cx, |e, cx| e.toggle_source_audio(cx))),
         MenuEntry::new("Delete", false, |this, _, cx| this.editor.update(cx, |e, cx| e.delete_selected(cx))),
     ];
+    this.open_menu(position, entries, cx);
+}
+
+/// Right-click on a track header (Premiere's Add/Delete Tracks).
+fn track_menu(this: &mut Workspace, track_id: &str, position: Point<Pixels>, cx: &mut Context<Workspace>) {
+    let tracks = this.editor.read(cx).tracks();
+    let Some(index) = tracks.index_of(track_id) else { return };
+    let Some(track) = tracks.track(track_id) else { return };
+    let label = tracks.label(track_id).unwrap_or_default();
+    let (audio, locked) = (track.is_audio(), track.is_locked());
+    let audio_end = tracks.len();
+    let id = track_id.to_string();
+    let (lock_id, delete_id) = (id.clone(), id.clone());
+    let mut entries = vec![
+        MenuEntry::new(if audio { "Add audio track above" } else { "Add video track above" }, false, move |this, _, cx| this.editor.update(cx, |e, cx| e.add_track(audio, index, cx))),
+        MenuEntry::new(if audio { "Add audio track below" } else { "Add video track below" }, false, move |this, _, cx| this.editor.update(cx, |e, cx| e.add_track(audio, index + 1, cx))),
+    ];
+    if audio {
+        entries.push(MenuEntry::new("Add video track", false, |this, _, cx| this.editor.update(cx, |e, cx| e.add_track(false, 0, cx))));
+    } else {
+        entries.push(MenuEntry::new("Add audio track", false, move |this, _, cx| this.editor.update(cx, |e, cx| e.add_track(true, audio_end, cx))));
+    }
+    entries.push(MenuEntry::new(if locked { format!("Unlock {label}") } else { format!("Lock {label}") }, false, move |this, _, cx| this.editor.update(cx, |e, cx| e.toggle_track_locked(&lock_id, cx))));
+    entries.push(MenuEntry::new(format!("Delete {label} and its clips"), false, move |this, _, cx| this.editor.update(cx, |e, cx| e.delete_track(&delete_id, cx))));
     this.open_menu(position, entries, cx);
 }
 
@@ -351,6 +454,13 @@ pub(super) fn render(this: &mut Workspace, window: &mut Window, cx: &mut Context
     let snapping = editor.snapping;
     let ripple = editor.ripple;
     let zoom = editor.zoom;
+    let linked_selection = editor.linked_selection;
+    let tool = this.timeline.tool;
+    let track_size = this.timeline.size;
+    let track_rows = layout(editor.tracks(), track_size);
+    let main_index = editor.tracks().main_index();
+    let labels_text: Vec<String> = editor.tracks().ordered().map(|t| editor.tracks().label(&t.id).unwrap_or_default()).collect();
+    let any_solo = editor.tracks().ordered().any(Track::is_solo);
     let tracks: Vec<editor::Track> = editor.tracks().ordered().cloned().collect();
     let bookmarks: Vec<MediaTime> = editor.project.scene().bookmarks.iter().map(|b| b.time).collect();
     let selection: BTreeSet<String> = editor.selection.iter().map(|r| r.element_id.clone()).collect();
@@ -365,86 +475,209 @@ pub(super) fn render(this: &mut Workspace, window: &mut Window, cx: &mut Context
     };
     let content_cell = this.timeline.content.clone();
 
-    // Toolbar (`timeline/components/index.tsx`).
-    let toolbar = div()
-        .flex()
-        .items_center()
-        .gap(px(3.))
-        .h(px(32.))
-        .px(px(8.))
-        .border_b_1()
-        .border_color(colors.border)
-        .child(icon_button("tl-split", "✂", false, window).on_click(cx.listener(|this, _, _, cx| this.editor.update(cx, |e, cx| e.split(ops::RetainSide::Both, cx)))))
-        .child(icon_button("tl-split-left", "⇤", false, window).on_click(cx.listener(|this, _, _, cx| this.editor.update(cx, |e, cx| e.split(ops::RetainSide::Right, cx)))))
-        .child(icon_button("tl-split-right", "⇥", false, window).on_click(cx.listener(|this, _, _, cx| this.editor.update(cx, |e, cx| e.split(ops::RetainSide::Left, cx)))))
-        .child(icon_button("tl-duplicate", "Dup", false, window).on_click(cx.listener(|this, _, _, cx| this.editor.update(cx, |e, cx| e.duplicate_selected(cx)))))
-        .child(icon_button("tl-delete", "Del", false, window).on_click(cx.listener(|this, _, _, cx| this.editor.update(cx, |e, cx| e.delete_selected(cx)))))
-        .child(icon_button("tl-bookmark", "⚑", false, window).on_click(cx.listener(|this, _, _, cx| this.editor.update(cx, |e, cx| e.toggle_bookmark(cx)))))
-        .child(div().w(px(8.)))
-        .child(toggle_button("tl-snapping", "Snap", snapping, window).on_click(cx.listener(|this, _, _, cx| {
-            this.editor.update(cx, |e, cx| {
-                e.snapping = !e.snapping;
+    // Toolbar. Simple keeps the everyday edits; Advanced adds Premiere's
+    // tools, split variants, ripple, linking, tracks and track sizes.
+    let advanced = this.mode.advanced();
+    let sep = || div().w(px(1.)).h(px(16.)).mx(px(5.)).bg(colors.border);
+    let mut toolbar = div().flex().items_center().gap(px(2.)).h(px(38.)).px(px(8.));
+    if advanced {
+        toolbar = toolbar
+            .child(icons::tool_button("tl-tool-select", Icon::Select, "Selection tool (V)", tool == Tool::Selection, window).on_click(cx.listener(|this, _, _, cx| {
+                this.timeline.tool = Tool::Selection;
                 cx.notify();
-            })
-        })))
-        .child(toggle_button("tl-ripple", "Ripple", ripple, window).on_click(cx.listener(|this, _, _, cx| {
-            this.editor.update(cx, |e, cx| {
-                e.ripple = !e.ripple;
+            })))
+            .child(icons::tool_button("tl-tool-razor", Icon::Razor, "Razor tool (C)", tool == Tool::Razor, window).on_click(cx.listener(|this, _, _, cx| {
+                this.timeline.tool = Tool::Razor;
                 cx.notify();
-            })
-        })))
-        .child(div().flex_1())
-        .child(icon_button("tl-zoom-out", "−", false, window).on_click(cx.listener(|this, _, _, cx| this.editor.update(cx, |e, cx| e.set_zoom(e.zoom / 1.25, cx)))))
-        .child(div().w(px(48.)).text_center().text_xs().child(format!("{:.0}%", zoom * 100.0)))
-        .child(icon_button("tl-zoom-in", "+", false, window).on_click(cx.listener(|this, _, _, cx| this.editor.update(cx, |e, cx| e.set_zoom(e.zoom * 1.25, cx)))))
-        .child(super::widgets::button("tl-fit", "Fit", window).on_click(cx.listener(|this, _, _, cx| {
+            })))
+            .child(sep());
+    }
+    toolbar = toolbar.child(
+        icons::icon_label_button("tl-split", Icon::Razor, "Split", false, window)
+            .px(px(8.))
+            .tooltip(super::motion::tooltip("Split at the playhead (S)"))
+            .on_click(cx.listener(|this, _, _, cx| this.editor.update(cx, |e, cx| e.split(ops::RetainSide::Both, cx)))),
+    );
+    if advanced {
+        toolbar = toolbar
+            .child(icons::tool_button("tl-split-left", Icon::SplitLeft, "Split, keep the right side (Q)", false, window).on_click(cx.listener(|this, _, _, cx| this.editor.update(cx, |e, cx| e.split(ops::RetainSide::Right, cx)))))
+            .child(icons::tool_button("tl-split-right", Icon::SplitRight, "Split, keep the left side (W)", false, window).on_click(cx.listener(|this, _, _, cx| this.editor.update(cx, |e, cx| e.split(ops::RetainSide::Left, cx)))))
+            .child(icons::tool_button("tl-duplicate", Icon::Duplicate, format!("Duplicate ({})", super::header::shortcut("D")), false, window).on_click(cx.listener(|this, _, _, cx| this.editor.update(cx, |e, cx| e.duplicate_selected(cx)))));
+    }
+    toolbar = toolbar.child(icons::tool_button("tl-delete", Icon::Delete, "Delete (⌫)", false, window).on_click(cx.listener(|this, _, _, cx| this.editor.update(cx, |e, cx| e.delete_selected(cx)))));
+    if advanced {
+        toolbar = toolbar.child(icons::tool_button("tl-bookmark", Icon::Bookmark, "Bookmark at the playhead (B)", false, window).on_click(cx.listener(|this, _, _, cx| this.editor.update(cx, |e, cx| e.toggle_bookmark(cx)))));
+    }
+    toolbar = toolbar.child(sep()).child(icons::tool_button("tl-snapping", Icon::Magnet, if snapping { "Snapping on (N)" } else { "Snapping off (N)" }, snapping, window).on_click(cx.listener(|this, _, _, cx| {
+        this.editor.update(cx, |e, cx| {
+            e.snapping = !e.snapping;
+            cx.notify();
+        })
+    })));
+    if advanced {
+        toolbar = toolbar
+            .child(icons::tool_button("tl-ripple", Icon::Ripple, if ripple { "Ripple editing on" } else { "Ripple editing off" }, ripple, window).on_click(cx.listener(|this, _, _, cx| {
+                this.editor.update(cx, |e, cx| {
+                    e.ripple = !e.ripple;
+                    cx.notify();
+                })
+            })))
+            .child(icons::tool_button("tl-linked", if linked_selection { Icon::Link } else { Icon::Unlink }, if linked_selection { "Linked selection on" } else { "Linked selection off" }, linked_selection, window).on_click(cx.listener(|this, _, _, cx| {
+                this.editor.update(cx, |e, cx| {
+                    e.linked_selection = !e.linked_selection;
+                    cx.notify();
+                })
+            })))
+            .child(sep())
+            .child(icons::icon_label_button("tl-add-track", Icon::Plus, "Track", false, window).px(px(8.)).child(icons::icon(Icon::ChevronDown, 12.0, colors.muted_foreground)).on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+                let entries = vec![
+                    MenuEntry::new("Video track", false, |this, _, cx| this.editor.update(cx, |e, cx| e.add_track(false, 0, cx))),
+                    MenuEntry::new("Audio track", false, |this, _, cx| {
+                        this.editor.update(cx, |e, cx| {
+                            let end = e.tracks().len();
+                            e.add_track(true, end, cx)
+                        })
+                    }),
+                ];
+                this.open_menu(event.position(), entries, cx);
+            })));
+    }
+    toolbar = toolbar.child(div().flex_1());
+    if advanced {
+        toolbar = toolbar
+            .children(TrackSize::ALL.iter().map(|&size| {
+                icons::base_text_button(SharedString::from(format!("tl-size-{size:?}")), size.label(), size == track_size, window)
+                    .tooltip(super::motion::tooltip(format!("Track height: {}", match size {
+                        TrackSize::Small => "small",
+                        TrackSize::Medium => "medium",
+                        TrackSize::Large => "large",
+                    })))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.timeline.size = size;
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }))
+            .child(sep());
+    }
+    let toolbar = toolbar
+        .child(icons::tool_button("tl-zoom-out", Icon::ZoomOut, "Zoom out", false, window).on_click(cx.listener(|this, _, _, cx| zoom_by(this, 1.0 / 1.25, cx))))
+        .child(div().w(px(44.)).text_center().text_xs().text_color(colors.muted_foreground).child(format!("{:.0}%", zoom * 100.0)))
+        .child(icons::tool_button("tl-zoom-in", Icon::ZoomIn, "Zoom in", false, window).on_click(cx.listener(|this, _, _, cx| zoom_by(this, 1.25, cx))))
+        .child(icons::base_text_button("tl-fit", "Fit", false, window).tooltip(super::motion::tooltip("Fit the whole edit")).on_click(cx.listener(|this, _, _, cx| {
             let width = this.timeline.content.get().map_or(800.0, |b| f32::from(b.size.width)) as f64;
-            this.editor.update(cx, |e, cx| {
-                let duration = e.duration().to_seconds_f64().max(1.0);
-                e.set_zoom((width - 40.0) / (duration * crate::state::BASE_PIXELS_PER_SECOND), cx);
-                e.scroll_x = 0.0;
-            })
+            let duration = this.editor.read(cx).duration().to_seconds_f64().max(1.0);
+            this.animate_zoom((width - 40.0) / (duration * crate::state::BASE_PIXELS_PER_SECOND), None, Some(0.0), cx);
         })));
 
-    // Track labels.
-    let mut labels = div().w(px(LABELS_WIDTH)).flex_none().relative().overflow_hidden().border_r_1().border_color(colors.border);
-    let mut top = RULER_HEIGHT + TOP_PADDING - scroll_y;
+    // Track headers and rows.
+    let origin_top = RULER_HEIGHT + TOP_PADDING - scroll_y;
+    let mut labels = div()
+        .id("track-headers")
+        .w(px(LABELS_WIDTH))
+        .flex_none()
+        .relative()
+        .overflow_hidden()
+        .border_r_1()
+        .border_color(colors.border)
+        .on_scroll_wheel(cx.listener(on_scroll));
     let mut rows: Vec<AnyElement> = Vec::new();
     let mut row_tops = Vec::new();
     for (index, track) in tracks.iter().enumerate() {
-        let height = track_height(track.track_type);
+        let (row_top, height) = track_rows[index];
+        let top = origin_top + row_top;
         row_tops.push(top);
-        let id = track.id.clone();
-        let id_hide = track.id.clone();
-        let label = if index == tracks.iter().position(|t| t.track_type == TrackType::Video && t.name == editor::MAIN_TRACK_NAME).unwrap_or(usize::MAX) { "Main".to_string() } else { track.name.clone() };
-        labels = labels.child(
+        let locked = track.is_locked();
+        let audio = track.is_audio();
+        let small = track_size == TrackSize::Small;
+        let header_button = |id: String, glyph: &'static str, active: bool, window: &mut Window| {
+            toggle_button(SharedString::from(id), glyph, active, window).w(px(20.)).px(px(0.)).h(px(18.)).text_size(px(10.))
+        };
+        let header_icon_button = |id: String, glyph: Icon, active: bool, window: &mut Window| icons::icon_button(SharedString::from(id), glyph, active, window).w(px(20.)).h(px(18.));
+        let (lock_id, hide_id, mute_id, solo_id, menu_id) = (track.id.clone(), track.id.clone(), track.id.clone(), track.id.clone(), track.id.clone());
+        let name = if index == main_index {
+            "Main".to_string()
+        } else if track.name == "Video" || track.name == "Audio" || track.name == editor::MAIN_TRACK_NAME {
+            String::new()
+        } else {
+            track.name.clone()
+        };
+        let mut header = div()
+            .id(SharedString::from(format!("track-header-{}", track.id)))
+            .absolute()
+            .top(px(top))
+            .left_0()
+            .w_full()
+            .h(px(height))
+            .px(px(4.))
+            .flex()
+            .items_center()
+            .gap(px(3.))
+            .bg(if audio { colors.chart_3.opacity(0.08) } else { colors.chart_1.opacity(0.08) })
+            .when(locked, |d| d.bg(colors.muted.opacity(0.6)))
+            .child(
+                div()
+                    .w(px(26.))
+                    .h(px(18.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(3.))
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .bg(if audio { colors.chart_3.opacity(0.35) } else { colors.chart_1.opacity(0.35) })
+                    .child(labels_text[index].clone()),
+            )
+            .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_size(px(10.)).text_color(colors.muted_foreground).when(!small, |d| d.child(name)))
+            // Simple hides lock, unless the track is locked.
+            .when(advanced || locked, |d| {
+                d.child(header_icon_button(format!("lock-{}", track.id), if locked { Icon::Lock } else { Icon::Unlock }, locked, window).on_click(cx.listener(move |this, _, _, cx| {
+                    let id = lock_id.clone();
+                    this.editor.update(cx, |e, cx| e.toggle_track_locked(&id, cx));
+                })))
+            })
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                track_menu(this, &menu_id, event.position, cx);
+                cx.stop_propagation();
+            }));
+        if audio {
+            let silenced_by_solo = any_solo && !track.is_solo();
+            header = header
+                .child(header_button(format!("mute-{}", track.id), "M", track.is_muted(), window).on_click(cx.listener(move |this, _, _, cx| {
+                    let id = mute_id.clone();
+                    this.editor.update(cx, |e, cx| e.toggle_track_muted(&id, cx));
+                })))
+                .when(advanced || track.is_solo(), |d| {
+                    d.child(header_button(format!("solo-{}", track.id), "S", track.is_solo(), window).when(silenced_by_solo, |b| b.opacity(0.5)).on_click(cx.listener(move |this, _, _, cx| {
+                        let id = solo_id.clone();
+                        this.editor.update(cx, |e, cx| e.toggle_track_solo(&id, cx));
+                    })))
+                });
+        } else {
+            header = header.child(header_icon_button(format!("hide-{}", track.id), if track.is_hidden() { Icon::ViewOff } else { Icon::View }, track.is_hidden(), window).on_click(cx.listener(move |this, _, _, cx| {
+                let id = hide_id.clone();
+                this.editor.update(cx, |e, cx| e.toggle_track_hidden(&id, cx));
+            })));
+        }
+        labels = labels.child(header);
+        if index == main_index {
+            // The V/A divider.
+            let divider_top = top + height + DIVIDER / 2.0 - 1.0;
+            labels = labels.child(div().absolute().left_0().right_0().top(px(divider_top)).h(px(2.)).bg(colors.border));
+            rows.push(div().absolute().left_0().right_0().top(px(divider_top)).h(px(2.)).bg(colors.border).into_any_element());
+        }
+        // Track background row.
+        rows.push(
             div()
                 .absolute()
-                .top(px(top))
                 .left_0()
-                .w_full()
+                .right_0()
+                .top(px(top))
                 .h(px(height))
-                .px(px(6.))
-                .flex()
-                .items_center()
-                .gap(px(2.))
-                .text_xs()
-                .child(div().flex_1().overflow_hidden().child(label))
-                .when(track.can_have_audio(), |d| {
-                    d.child(toggle_button(SharedString::from(format!("mute-{}", track.id)), if track.is_muted() { "M" } else { "A" }, track.is_muted(), window).w(px(22.)).px(px(0.)).h(px(18.)).on_click(cx.listener(move |this, _, _, cx| {
-                        let id = id.clone();
-                        this.editor.update(cx, |e, cx| e.toggle_track_muted(&id, cx));
-                    })))
-                })
-                .when(track.can_be_hidden(), |d| {
-                    d.child(toggle_button(SharedString::from(format!("hide-{}", track.id)), if track.is_hidden() { "H" } else { "V" }, track.is_hidden(), window).w(px(22.)).px(px(0.)).h(px(18.)).on_click(cx.listener(move |this, _, _, cx| {
-                        let id = id_hide.clone();
-                        this.editor.update(cx, |e, cx| e.toggle_track_hidden(&id, cx));
-                    })))
-                }),
+                .bg(if locked { colors.muted.opacity(0.7) } else { colors.muted.opacity(0.3) })
+                .into_any_element(),
         );
-        // Track background row.
-        rows.push(div().absolute().left_0().right_0().top(px(top)).h(px(height)).bg(colors.muted.opacity(0.35)).into_any_element());
         // Elements.
         for element in &track.elements {
             let x = (element.start_time.to_seconds_f64() * pps - scroll_x) as f32;
@@ -468,13 +701,15 @@ pub(super) fn render(this: &mut Workspace, window: &mut Window, cx: &mut Context
                 .border_1()
                 .border_color(if selected { colors.ring } else { color.opacity(0.8) })
                 .when(selected, |d| d.border_2())
-                .cursor_grab();
+                .when(locked, |d| d.opacity(0.5))
+                .when(!locked && tool == Tool::Selection, |d| d.cursor_grab())
+                .when(!locked && tool == Tool::Razor, |d| d.cursor_crosshair());
             // Thumbnail for video and images.
-            if let Some(thumb) = element.media_id().and_then(|id| thumbnails.get(id)).filter(|_| track.track_type == TrackType::Video) {
+            if let Some(thumb) = element.media_id().and_then(|id| thumbnails.get(id)).filter(|_| !audio && element.visual().is_some()) {
                 block = block.child(img(thumb.clone()).absolute().left_0().top_0().h_full().w(px((height * 16.0 / 9.0).min(w))).object_fit(ObjectFit::Cover).opacity(0.8));
             }
             // Waveform for sound.
-            let peaks = element.media_id().filter(|_| element.has_audio() && track.track_type == TrackType::Audio).and_then(|id| waveforms.get(id).cloned());
+            let peaks = element.media_id().filter(|_| element.has_audio() && audio).and_then(|id| waveforms.get(id).cloned());
             if let Some(peaks) = peaks {
                 let rate = editor::retime::rate(element.retime());
                 let trim = element.trim_start.to_seconds_f64();
@@ -506,9 +741,7 @@ pub(super) fn render(this: &mut Workspace, window: &mut Window, cx: &mut Context
                             .bottom(px(1.))
                             .w(px(10.))
                             .h(px(10.))
-                            .text_size(px(10.))
-                            .text_color(if is_selected { colors.ring } else { colors.foreground })
-                            .child("◆")
+                            .child(icons::icon(Icon::KeyframeFilled, 10.0, if is_selected { colors.ring } else { colors.foreground }))
                             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
                                 let (r, path, key) = (r.clone(), path.clone(), key.clone());
                                 this.editor.update(cx, |editor, cx| {
@@ -522,47 +755,64 @@ pub(super) fn render(this: &mut Workspace, window: &mut Window, cx: &mut Context
             }
             let badge = if element.is_muted() { " (muted)" } else if element.is_hidden() { " (hidden)" } else { "" };
             let speed = element.retime().map(|r| format!(" {:.2}x", r.rate)).unwrap_or_default();
-            let (r_down, r_left, r_right, r_menu) = (r.clone(), r.clone(), r.clone(), r.clone());
-            block = block
-                .child(div().absolute().left(px(4.)).top(px(2.)).text_size(px(10.)).text_color(colors.foreground).whitespace_nowrap().child(format!("{}{speed}{badge}", element.name)))
-                .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    this.focus_editor(window);
-                    on_element_down(this, &r_down, event, cx)
-                }))
-                .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    element_menu(this, &r_menu, event.position, cx);
-                    cx.stop_propagation();
-                }))
-                .child(
-                    div()
-                        .id(SharedString::from(format!("trim-l-{}", element.id)))
-                        .absolute()
-                        .left_0()
-                        .top_0()
-                        .h_full()
-                        .w(px(EDGE_HANDLE))
-                        .cursor_ew_resize()
-                        .hover(|s| s.bg(gpui::white().opacity(0.4)))
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
-                            this.focus_editor(window);
-                            on_edge_down(this, &r_left, Edge::Start, cx)
-                        })),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("trim-r-{}", element.id)))
-                        .absolute()
-                        .right_0()
-                        .top_0()
-                        .h_full()
-                        .w(px(EDGE_HANDLE))
-                        .cursor_ew_resize()
-                        .hover(|s| s.bg(gpui::white().opacity(0.4)))
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
-                            this.focus_editor(window);
-                            on_edge_down(this, &r_right, Edge::End, cx)
-                        })),
-                );
+            // Linked clips have underlined names, as in Premiere.
+            let linked = element.link_id.is_some();
+            block = block.child(
+                div()
+                    .absolute()
+                    .left(px(4.))
+                    .top(px(2.))
+                    .text_size(px(10.))
+                    .text_color(colors.foreground)
+                    .whitespace_nowrap()
+                    .when(linked, |d| d.underline())
+                    .child(format!("{}{speed}{badge}", element.name)),
+            );
+            if !locked {
+                let (r_down, r_left, r_right, r_menu) = (r.clone(), r.clone(), r.clone(), r.clone());
+                block = block
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        this.focus_editor(window);
+                        on_element_down(this, &r_down, event, cx)
+                    }))
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        element_menu(this, &r_menu, event.position, cx);
+                        cx.stop_propagation();
+                    }));
+                if tool == Tool::Selection {
+                    block = block
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("trim-l-{}", element.id)))
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .h_full()
+                                .w(px(EDGE_HANDLE))
+                                .cursor_ew_resize()
+                                .hover(|s| s.bg(gpui::white().opacity(0.4)))
+                                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                                    this.focus_editor(window);
+                                    on_edge_down(this, &r_left, Edge::Start, cx)
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("trim-r-{}", element.id)))
+                                .absolute()
+                                .right_0()
+                                .top_0()
+                                .h_full()
+                                .w(px(EDGE_HANDLE))
+                                .cursor_ew_resize()
+                                .hover(|s| s.bg(gpui::white().opacity(0.4)))
+                                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                                    this.focus_editor(window);
+                                    on_edge_down(this, &r_right, Edge::End, cx)
+                                })),
+                        );
+                }
+            }
             rows.push(block.into_any_element());
         }
         // Transition markers across cuts.
@@ -584,7 +834,6 @@ pub(super) fn render(this: &mut Workspace, window: &mut Window, cx: &mut Context
                     .into_any_element(),
             );
         }
-        top += height + TRACK_GAP;
     }
     let _ = media;
 
@@ -674,14 +923,28 @@ pub(super) fn render(this: &mut Workspace, window: &mut Window, cx: &mut Context
     let _ = (fps, row_tops);
     div()
         .id("timeline-panel")
-        .h(px(300.))
+        .h(px(340.))
         .flex_none()
         .flex()
         .flex_col()
+        .rounded(px(10.))
+        .overflow_hidden()
         .bg(colors.card)
         .child(toolbar)
+        .child(div().h(px(1.)).bg(colors.border))
         .child(div().flex().flex_1().min_h(px(0.)).child(labels).child(content))
         .into_any_element()
+}
+
+/// Zooms by `factor` around the middle of the visible timeline, animated.
+pub(super) fn zoom_by(this: &mut Workspace, factor: f64, cx: &mut Context<Workspace>) {
+    let editor = this.editor.read(cx);
+    // Chain presses: zoom from where the running animation is heading.
+    let from = this.zoom_target().unwrap_or(editor.zoom);
+    let width = this.timeline.content.get().map_or(800.0, |b| f32::from(b.size.width)) as f64;
+    let middle = width / 2.0;
+    let anchor = (editor.scroll_x + middle) / editor.pixels_per_second();
+    this.animate_zoom(from * factor, Some((anchor, middle)), None, cx);
 }
 
 fn paint_waveform(bounds: Bounds<Pixels>, peaks: &Arc<Vec<f32>>, trim: f64, duration: f64, rate: f64, color: Hsla, window: &mut Window) {

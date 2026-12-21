@@ -11,6 +11,7 @@ use gpui::{AnyElement, Context, Div, SharedString, Window, div, prelude::*, px};
 
 use super::widgets::{KeyState, button, color_swatch, css_to_hsla, format_number, keyframe_toggle, muted_text, row, section, toggle_button};
 use super::{MenuEntry, Workspace};
+use super::icons::{self, Icon};
 use crate::theme::ActiveTheme;
 
 const SWATCHES: [&str; 10] = ["#ffffff", "#000000", "#ff3b30", "#ff9500", "#ffcc00", "#34c759", "#00c7be", "#007aff", "#af52de", "#ff2d55"];
@@ -30,6 +31,16 @@ struct Ctx {
     r: ElementRef,
     element: Element,
     local: MediaTime,
+    /// Advanced mode: keyframe toggles on every animatable property.
+    advanced: bool,
+}
+
+impl Ctx {
+    /// Simple mode shows keyframe toggles only on properties that already
+    /// have keyframes.
+    fn shows_keys(&self, state: KeyState) -> bool {
+        self.advanced || state != KeyState::Static
+    }
 }
 
 impl Ctx {
@@ -58,12 +69,12 @@ fn animated_number(this: &mut Workspace, c: &Ctx, label: &str, path: &str, value
     let state = key_state(&c.element, path, c.local);
     let r = c.r.clone();
     let path_owned = path.to_string();
-    let mut out = row(label.to_string(), window)
-        .child(div().flex_1().child(field))
-        .child(keyframe_toggle(SharedString::from(format!("kf-{key}")), state, window).on_click(cx.listener(move |this, _, _, cx| {
+    let mut out = row(label.to_string(), window).child(div().flex_1().child(field)).when(c.shows_keys(state), |d| {
+        d.child(keyframe_toggle(SharedString::from(format!("kf-{key}")), state, window).on_click(cx.listener(move |this, _, _, cx| {
             let (r, path) = (r.clone(), path_owned.clone());
             this.editor.update(cx, |editor, cx| editor.toggle_keyframe(&r, &path, cx));
-        })));
+        })))
+    });
     if state == KeyState::OnKey {
         out = out.child(easing_button(c, path, window, cx));
     }
@@ -121,7 +132,9 @@ fn color_row(this: &mut Workspace, c: &Ctx, label: &str, key: &str, value: &str,
     let mut first = row(label.to_string(), window)
         .child(color_swatch(SharedString::from(format!("cur-{field_key}")), css_to_hsla(value), false, window))
         .child(div().flex_1().child(field));
-    if let Some(path) = animated_path {
+    if let Some(path) = animated_path
+        && c.shows_keys(key_state(&c.element, path, c.local))
+    {
         let state = key_state(&c.element, path, c.local);
         let (r, path) = (c.r.clone(), path.to_string());
         first = first.child(keyframe_toggle(SharedString::from(format!("kf-{field_key}")), state, window).on_click(cx.listener(move |this, _, _, cx| {
@@ -186,7 +199,7 @@ fn param_field(
             let label = options.iter().find(|(v, _)| *v == current).map_or(current.clone(), |(_, l)| l.clone());
             let options = options.clone();
             row(def.label.clone(), window)
-                .child(button(SharedString::from(format!("select-{key}")), format!("{label} ▾"), window).flex_1().on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                .child(icons::dropdown_button(SharedString::from(format!("select-{key}")), label.clone(), window).flex_1().on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                     let entries = options
                         .iter()
                         .map(|(value, label)| {
@@ -214,10 +227,12 @@ fn animated_number_param(this: &mut Workspace, c: &Ctx, label: &str, path: &str,
     });
     let state = key_state(&c.element, path, c.local);
     let (r, path_owned) = (c.r.clone(), path.to_string());
-    row(label.to_string(), window).child(div().flex_1().child(field)).child(keyframe_toggle(SharedString::from(format!("kf-{key}")), state, window).on_click(cx.listener(move |this, _, _, cx| {
-        let (r, path) = (r.clone(), path_owned.clone());
-        this.editor.update(cx, |editor, cx| editor.toggle_keyframe(&r, &path, cx));
-    })))
+    row(label.to_string(), window).child(div().flex_1().child(field)).when(c.shows_keys(state), |d| {
+        d.child(keyframe_toggle(SharedString::from(format!("kf-{key}")), state, window).on_click(cx.listener(move |this, _, _, cx| {
+            let (r, path) = (r.clone(), path_owned.clone());
+            this.editor.update(cx, |editor, cx| editor.toggle_keyframe(&r, &path, cx));
+        })))
+    })
 }
 
 pub(super) fn add_effect(this: &mut Workspace, effect_type: &str, cx: &mut Context<Workspace>) {
@@ -308,7 +323,7 @@ fn blending_section(this: &mut Workspace, c: &Ctx, window: &mut Window, cx: &mut
     let mode = visual.blend_mode.unwrap_or_default();
     let r = c.r.clone();
     section("Blending", window).child(animated_number(this, c, "Opacity %", animation::OPACITY, opacity, 0.01, 100.0, window, cx)).child(
-        row("Blend mode", window).child(button("blend-mode", format!("{} ▾", mode.label()), window).flex_1().on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+        row("Blend mode", window).child(icons::dropdown_button("blend-mode", mode.label(), window).flex_1().on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
             let entries = BlendMode::ALL
                 .iter()
                 .map(|candidate| {
@@ -387,7 +402,7 @@ fn text_section(this: &mut Workspace, c: &Ctx, window: &mut Window, cx: &mut Con
     });
     let r = c.r.clone();
     let font = text.font_family.clone();
-    let font_button = button("font-family", format!("{font} ▾"), window).flex_1().on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+    let font_button = icons::dropdown_button("font-family", font.clone(), window).flex_1().on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
         let mut families = vec!["Arial".to_string(), "Helvetica".into(), "Times New Roman".into(), "Courier New".into(), "Georgia".into(), "Verdana".into()];
         families.extend(raster::text::font_families());
         families.dedup();
@@ -553,7 +568,7 @@ fn masks_section(this: &mut Workspace, c: &Ctx, window: &mut Window, cx: &mut Co
     let Some(mask) = visual.masks.first().cloned() else {
         let r = c.r.clone();
         let quad = super::preview::element_quad(this.editor.read(cx), &c.element);
-        return s.child(button("add-mask", "Add mask ▾", window).on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+        return s.child(icons::dropdown_button("add-mask", "Add mask", window).on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
             let (w, h) = quad.map_or((1920.0, 1080.0), |q| (q.w, q.h));
             let entries = MaskType::ALL
                 .iter()
@@ -651,7 +666,7 @@ fn effects_section(this: &mut Workspace, c: &Ctx, window: &mut Window, cx: &mut 
                         }
                     })
                 })))
-                .child(button(SharedString::from(format!("fx-remove-{}", effect.id)), "✕", window).on_click(cx.listener(move |this, _, _, cx| {
+                .child(icons::icon_button(SharedString::from(format!("fx-remove-{}", effect.id)), Icon::Close, false, window).on_click(cx.listener(move |this, _, _, cx| {
                     let id = id_remove.clone();
                     update(this, &r_remove, "Remove effect", cx, move |element| {
                         if let Some(visual) = element.visual_mut() {
@@ -678,7 +693,7 @@ fn effects_section(this: &mut Workspace, c: &Ctx, window: &mut Window, cx: &mut 
             }));
         }
     }
-    s.child(button("add-effect", "Add effect ▾", window).on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
+    s.child(icons::dropdown_button("add-effect", "Add effect", window).on_click(cx.listener(|this, event: &gpui::ClickEvent, _, cx| {
         let entries = params::effect_definitions()
             .into_iter()
             .map(|def| {
@@ -720,7 +735,7 @@ fn transition_section(this: &mut Workspace, c: &Ctx, window: &mut Window, cx: &m
     match existing {
         None => {
             let r = c.r.clone();
-            s = s.child(button("add-transition", "Add transition ▾", window).on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+            s = s.child(icons::dropdown_button("add-transition", "Add transition", window).on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                 let entries = TransitionKind::ALL
                     .iter()
                     .map(|kind| {
@@ -738,7 +753,7 @@ fn transition_section(this: &mut Workspace, c: &Ctx, window: &mut Window, cx: &m
         Some(transition) => {
             let (r, kind) = (c.r.clone(), transition.kind);
             let duration = transition.duration.to_seconds_f64();
-            s = s.child(row("Kind", window).child(button("transition-kind", format!("{} ▾", kind.label()), window).flex_1().on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+            s = s.child(row("Kind", window).child(icons::dropdown_button("transition-kind", kind.label(), window).flex_1().on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                 let entries = TransitionKind::ALL
                     .iter()
                     .map(|candidate| {
@@ -801,7 +816,10 @@ pub(super) fn render(this: &mut Workspace, window: &mut Window, cx: &mut Context
         r: ElementRef::new(&track.id, &element.id),
         local: editor.local_time(element),
         element: element.clone(),
+        advanced: this.mode.advanced(),
     });
+    let advanced = this.mode.advanced();
+    let anim_key = SharedString::from(format!("inspector-{}-{:?}", selection.as_ref().map_or("none", |c| c.r.element_id.as_str()), this.mode));
     let count = editor.selection.len();
     let fps = editor.fps();
     let mut body = div().flex().flex_col();
@@ -826,7 +844,10 @@ pub(super) fn render(this: &mut Workspace, window: &mut Window, cx: &mut Context
                 body = body.child(text_section(this, &c, window, cx));
             }
             if c.element.visual().is_some() {
-                body = body.child(transform_section(this, &c, window, cx)).child(blending_section(this, &c, window, cx));
+                body = body.child(transform_section(this, &c, window, cx));
+                if advanced {
+                    body = body.child(blending_section(this, &c, window, cx));
+                }
             }
             if matches!(c.element.kind, ElementKind::Graphic(_)) {
                 body = body.child(graphic_section(this, &c, window, cx));
@@ -837,10 +858,10 @@ pub(super) fn render(this: &mut Workspace, window: &mut Window, cx: &mut Context
             if c.element.is_retimable() {
                 body = body.child(speed_section(this, &c, window, cx));
             }
-            if c.element.is_maskable() {
+            if advanced && c.element.is_maskable() {
                 body = body.child(masks_section(this, &c, window, cx));
             }
-            if c.element.visual().is_some() {
+            if advanced && c.element.visual().is_some() {
                 body = body.child(effects_section(this, &c, window, cx));
             }
             if matches!(c.element.kind, ElementKind::Effect(_)) {
@@ -849,7 +870,7 @@ pub(super) fn render(this: &mut Workspace, window: &mut Window, cx: &mut Context
             if let Some(transition) = transition_section(this, &c, window, cx) {
                 body = body.child(transition);
             }
-            if let Some(keys) = keyframes_section(&c, window, cx) {
+            if let Some(keys) = keyframes_section(&c, window, cx).filter(|_| advanced) {
                 body = body.child(keys);
             }
         }
@@ -858,11 +879,11 @@ pub(super) fn render(this: &mut Workspace, window: &mut Window, cx: &mut Context
         .id("inspector")
         .w(px(320.))
         .flex_none()
-        .border_l_1()
-        .border_color(colors.border)
-        .bg(colors.sidebar)
+        .rounded(px(10.))
+        .overflow_hidden()
+        .bg(colors.card)
         .overflow_y_scroll()
-        .child(div().px(px(12.)).py(px(8.)).border_b_1().border_color(colors.border).text_xs().font_weight(gpui::FontWeight::SEMIBOLD).child("Properties"))
-        .child(body)
+        .child(div().px(px(12.)).pt(px(12.)).pb(px(4.)).text_xs().font_weight(gpui::FontWeight::SEMIBOLD).text_color(colors.muted_foreground).child("Properties"))
+        .child(super::motion::rise_in(body, anim_key, 4.0, super::motion::FAST))
         .into_any_element()
 }

@@ -557,6 +557,10 @@ pub struct Element {
     pub animations: Option<ElementAnimations>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden: Option<bool>,
+    /// Elements sharing a link id (a video and its sound) are selected,
+    /// moved, trimmed, split and deleted together (desktop addition).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_id: Option<String>,
     #[serde(flatten)]
     pub kind: ElementKind,
 }
@@ -573,6 +577,7 @@ impl Element {
             source_duration: None,
             animations: None,
             hidden: None,
+            link_id: None,
             kind,
         }
     }
@@ -796,6 +801,12 @@ pub struct Track {
     pub muted: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden: Option<bool>,
+    /// Locked tracks can't be edited (desktop addition).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked: Option<bool>,
+    /// While any track is soloed, only soloed tracks are heard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solo: Option<bool>,
 }
 
 impl Track {
@@ -805,7 +816,7 @@ impl Track {
             TrackType::Audio => (Some(false), None),
             _ => (None, Some(false)),
         };
-        Self { id: new_id(), name: name.into(), track_type, elements: Vec::new(), transitions: Vec::new(), muted, hidden }
+        Self { id: new_id(), name: name.into(), track_type, elements: Vec::new(), transitions: Vec::new(), muted, hidden, locked: None, solo: None }
     }
 
     pub fn is_muted(&self) -> bool {
@@ -814,14 +825,25 @@ impl Track {
     pub fn is_hidden(&self) -> bool {
         self.hidden.unwrap_or(false)
     }
+    pub fn is_locked(&self) -> bool {
+        self.locked.unwrap_or(false)
+    }
+    pub fn is_solo(&self) -> bool {
+        self.solo.unwrap_or(false)
+    }
+    pub fn is_audio(&self) -> bool {
+        self.track_type == TrackType::Audio
+    }
     pub fn can_have_audio(&self) -> bool {
         matches!(self.track_type, TrackType::Audio | TrackType::Video)
     }
     pub fn can_be_hidden(&self) -> bool {
         self.track_type != TrackType::Audio
     }
+    /// Audio tracks take sound; every other track takes any visual element,
+    /// like Premiere's video tracks.
     pub fn accepts(&self, element_type: ElementType) -> bool {
-        TrackType::for_element(element_type) == self.track_type
+        (element_type == ElementType::Audio) == self.is_audio()
     }
     pub fn end_time(&self) -> MediaTime {
         self.elements.iter().map(Element::end_time).max().unwrap_or(MediaTime::ZERO)
@@ -837,9 +859,16 @@ pub struct SceneTracks {
 
 pub const MAIN_TRACK_NAME: &str = "Main Track";
 
+/// Video tracks (including the main one, V1) and audio tracks a scene
+/// always has, like a new Premiere sequence.
+pub const DEFAULT_VIDEO_TRACKS: usize = 3;
+pub const DEFAULT_AUDIO_TRACKS: usize = 3;
+
 impl Default for SceneTracks {
     fn default() -> Self {
-        Self { overlay: Vec::new(), main: Track::new(TrackType::Video, MAIN_TRACK_NAME), audio: Vec::new() }
+        let mut tracks = Self { overlay: Vec::new(), main: Track::new(TrackType::Video, MAIN_TRACK_NAME), audio: Vec::new() };
+        tracks.ensure_default_tracks();
+        tracks
     }
 }
 
@@ -907,11 +936,38 @@ impl SceneTracks {
         self.main.id == track_id
     }
 
-    /// Removes overlay and audio tracks that hold no elements. The main track
-    /// always stays.
-    pub fn remove_empty_tracks(&mut self) {
-        self.overlay.retain(|track| !track.elements.is_empty());
-        self.audio.retain(|track| !track.elements.is_empty());
+    /// Adds empty tracks until there are at least V1–V3 and A1–A3. Tracks
+    /// are never removed just for being empty.
+    pub fn ensure_default_tracks(&mut self) {
+        while self.overlay.len() + 1 < DEFAULT_VIDEO_TRACKS {
+            self.overlay.insert(0, Track::new(TrackType::Video, TrackType::Video.label()));
+        }
+        while self.audio.len() < DEFAULT_AUDIO_TRACKS {
+            self.audio.push(Track::new(TrackType::Audio, TrackType::Audio.label()));
+        }
+    }
+
+    /// Whether a track's sound is heard: not muted, and soloed if any
+    /// track is.
+    pub fn is_audible(&self, track: &Track) -> bool {
+        let any_solo = self.ordered().any(Track::is_solo);
+        !track.is_muted() && (!any_solo || track.is_solo())
+    }
+
+    /// Premiere-style label: V1 is the main track, counting up through the
+    /// overlays; A1 is the first audio track, counting down.
+    pub fn label(&self, track_id: &str) -> Option<String> {
+        let index = self.index_of(track_id)?;
+        let main = self.main_index();
+        Some(if index <= main { format!("V{}", main - index + 1) } else { format!("A{}", index - main) })
+    }
+
+    /// Elements sharing `link_id`, as (track id, element id).
+    pub fn linked(&self, link_id: &str) -> Vec<(String, String)> {
+        self.all_elements()
+            .filter(|(_, element)| element.link_id.as_deref() == Some(link_id))
+            .map(|(track, element)| (track.id.clone(), element.id.clone()))
+            .collect()
     }
 }
 

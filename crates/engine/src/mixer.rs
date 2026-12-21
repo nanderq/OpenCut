@@ -33,8 +33,9 @@ struct Voice<'a> {
 /// Elements that make sound in the current scene, with their buffers.
 fn voices<'a>(project: &'a Project, sources: &AudioSources) -> Vec<Voice<'a>> {
     let mut voices = Vec::new();
-    for track in project.tracks().ordered() {
-        if !track.can_have_audio() || track.is_muted() {
+    let tracks = project.tracks();
+    for track in tracks.ordered() {
+        if !tracks.is_audible(track) {
             continue;
         }
         for element in &track.elements {

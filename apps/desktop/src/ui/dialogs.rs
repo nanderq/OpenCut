@@ -4,56 +4,55 @@
 use std::path::PathBuf;
 
 use editor::{Background, CanvasSize, CanvasSizeMode, FrameRate};
-use gpui::{AnyElement, Context, Focusable, SharedString, Window, deferred, div, prelude::*, px};
+use gpui::{AnimationExt, AnyElement, Context, Focusable, SharedString, Window, deferred, div, prelude::*, px};
 use media::encode::{ExportFormat, Quality};
 
 use super::widgets::{button, color_swatch, css_to_hsla, muted_text, primary_button, row, section, toggle_button};
-use super::{Dialog, PathPurpose, Workspace};
+use super::{Dialog, PathPurpose, Workspace, motion};
 use crate::state::ExportStatus;
 use crate::theme::ActiveTheme;
 
 fn frame(title: &str, body: AnyElement, window: &mut Window, cx: &mut Context<Workspace>) -> AnyElement {
     let colors = window.theme().colors;
-    deferred(
-        div()
-            .id("dialog-backdrop")
-            .absolute()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(gpui::black().opacity(0.5))
-            .occlude()
-            .child(
-                div()
-                    .id("dialog")
-                    .w(px(460.))
-                    .max_h(px(640.))
-                    .overflow_y_scroll()
-                    .rounded(px(8.))
-                    .bg(colors.popover)
-                    .border_1()
-                    .border_color(colors.border)
-                    .shadow_lg()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .px(px(14.))
-                            .py(px(10.))
-                            .border_b_1()
-                            .border_color(colors.border)
-                            .child(div().flex_1().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(title.to_string()))
-                            .child(button("dialog-close", "✕", window).on_click(cx.listener(|this, _, _, cx| {
-                                this.dialog = None;
-                                cx.notify();
-                            }))),
-                    )
-                    .child(body),
-            ),
-    )
-    .with_priority(1)
-    .into_any_element()
+    let card = div()
+        .id("dialog")
+        .w(px(460.))
+        .max_h(px(640.))
+        .overflow_y_scroll()
+        .rounded(px(12.))
+        .bg(colors.popover)
+        .border_1()
+        .border_color(colors.border)
+        .shadow_lg()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .px(px(16.))
+                .py(px(12.))
+                .border_b_1()
+                .border_color(colors.border)
+                .child(div().flex_1().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(title.to_string()))
+                .child(super::icons::tool_button("dialog-close", super::icons::Icon::Close, "Close (Esc)", false, window).on_click(cx.listener(|this, _, _, cx| {
+                    this.dialog = None;
+                    cx.notify();
+                }))),
+        )
+        .child(body);
+    let key = SharedString::from(format!("dialog-{title}"));
+    let backdrop = div()
+        .id("dialog-backdrop")
+        .absolute()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .occlude()
+        .child(motion::rise_in(card, SharedString::from(format!("{key}-card")), 12.0, motion::BASE));
+    let shade = gpui::black().opacity(0.5);
+    deferred(backdrop.with_animation(key, gpui::Animation::new(motion::FAST).with_easing(motion::ease_out), move |d, t| d.bg(shade.opacity(shade.a * t))))
+        .with_priority(1)
+        .into_any_element()
 }
 
 pub(super) fn render(this: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) -> Option<AnyElement> {
@@ -179,7 +178,8 @@ fn export(this: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>
 
 fn path_prompt(this: &mut Workspace, purpose: PathPurpose, window: &mut Window, cx: &mut Context<Workspace>) -> AnyElement {
     let hint = match purpose {
-        PathPurpose::Import => "One or more file paths, separated by ;",
+        PathPurpose::Import => "One or more file or folder paths, separated by ;",
+        PathPurpose::ImportFolder => "One or more folder paths, separated by ;",
         PathPurpose::Open => "Path to a .opencut project",
         PathPurpose::SaveAs => "Where to save the project",
         PathPurpose::ExportTo => "Output video file",
@@ -333,6 +333,9 @@ fn shortcuts(window: &mut Window) -> AnyElement {
         ("← / →", "Previous / next frame"),
         ("Shift+← / →", "Jump 5s"),
         ("Home / Enter, End", "Go to start, end"),
+        ("V / C", "Selection tool / razor tool"),
+        ("Alt+click", "Select one side of a linked clip"),
+        ("Ctrl+L", "Link / unlink selected clips"),
         ("S", "Split at playhead"),
         ("Q / W", "Split and remove left / right"),
         ("Delete / Backspace", "Delete selection"),

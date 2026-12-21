@@ -1071,6 +1071,7 @@ pub fn insert_captions_with(tracks: &mut SceneTracks, cues: &[SubtitleCue], canv
     let elements: Vec<Element> =
         cues.iter().enumerate().map(|(index, cue)| build_subtitle_text_element_with(index, cue, canvas, measurer)).collect();
     let track = tracks.track_mut(&track_id)?;
+    track.name = "Captions".into();
     track.elements.extend(elements);
     track.elements.sort_by_key(|element| element.start_time);
     Some(track_id)
@@ -1637,7 +1638,7 @@ Dialogue: 0:00:00.00,0:00:01.00,ok";
         let mut tracks = SceneTracks::default();
         tracks.overlay.push(Track::new(TrackType::Graphic, "Graphic"));
         assert_eq!(insert_captions(&mut tracks, &[], HD), None);
-        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks.len(), 7, "six default tracks plus the graphic one");
 
         let cues = vec![
             SubtitleCue { text: "b".into(), start: 2.0, duration: 1.0, style: None },
@@ -1646,11 +1647,12 @@ Dialogue: 0:00:00.00,0:00:01.00,ok";
         let id = insert_captions(&mut tracks, &cues, HD).unwrap();
         let track = tracks.track_at(0).unwrap();
         assert_eq!(track.id, id);
-        assert_eq!(track.track_type, TrackType::Text);
+        assert_eq!(track.track_type, TrackType::Video);
+        assert_eq!(track.name, "Captions");
         // Overlapping cues all land on the new track, sorted by start.
         assert_eq!(track.elements.len(), 2);
         assert_eq!(track.elements[0].name, "Caption 2");
         assert_eq!(track.elements[1].name, "Caption 1");
-        assert_eq!(tracks.len(), 3);
+        assert_eq!(tracks.len(), 8);
     }
 }

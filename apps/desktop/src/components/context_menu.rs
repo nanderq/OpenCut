@@ -203,7 +203,7 @@ impl Render for ContextMenu {
                                 div()
                                     .w(px(12.0))
                                     .text_center()
-                                    .child(if checked == &Some(true) { "✓" } else { "" }),
+                                    .when(checked == &Some(true), |d| d.child(crate::ui::icons::icon(crate::ui::icons::Icon::Check, 12.0, foreground))),
                             )
                             .child(div().flex_1().child(label.clone()))
                             .when_some(shortcut.clone(), |this, shortcut| {

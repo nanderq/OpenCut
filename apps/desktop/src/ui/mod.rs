@@ -2,10 +2,12 @@
 //! properties and timeline, plus key bindings, popups and dialogs.
 
 mod assets;
+pub(crate) mod icons;
 mod dialogs;
 mod header;
 mod inspector;
 mod mcp_tools;
+pub(crate) mod motion;
 mod preview;
 mod timeline;
 pub(crate) mod widgets;
@@ -23,6 +25,7 @@ use gpui::{
 use crate::components::text_input::{self, TextInput, TextInputEvent};
 use crate::state::Editor;
 use crate::theme::ActiveTheme;
+use icons::Icon;
 
 actions!(
     opencut,
@@ -53,6 +56,9 @@ actions!(
         ToggleMutedSelected,
         ToggleHiddenSelected,
         ToggleSourceAudio,
+        SelectionTool,
+        RazorTool,
+        ToggleLink,
         Save,
         SaveAs,
         OpenProject,
@@ -106,6 +112,10 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-z", Redo, keys),
         KeyBinding::new("ctrl-y", Redo, keys),
         KeyBinding::new("b", ToggleBookmark, keys),
+        KeyBinding::new("v", SelectionTool, keys),
+        KeyBinding::new("c", RazorTool, keys),
+        KeyBinding::new("ctrl-l", ToggleLink, keys),
+        KeyBinding::new("cmd-l", ToggleLink, keys),
         KeyBinding::new("ctrl-s", Save, any),
         KeyBinding::new("cmd-s", Save, any),
         KeyBinding::new("ctrl-shift-s", SaveAs, any),
@@ -125,6 +135,35 @@ pub(crate) fn bind_keys(cx: &mut App) {
     ]);
 }
 
+/// Simple hides the pro tools (razor, ripple, track controls, masks,
+/// effects, keyframes…); Advanced shows everything.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) enum EditMode {
+    #[default]
+    Simple,
+    Advanced,
+}
+
+impl EditMode {
+    fn file() -> PathBuf {
+        crate::storage::data_dir().join("edit-mode.json")
+    }
+
+    fn load() -> Self {
+        std::fs::read_to_string(Self::file()).ok().and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default()
+    }
+
+    fn save(self) {
+        if let Ok(json) = serde_json::to_string(&self) {
+            let _ = std::fs::write(Self::file(), json);
+        }
+    }
+
+    pub(crate) fn advanced(self) -> bool {
+        self == EditMode::Advanced
+    }
+}
+
 type MenuAction = Rc<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>;
 
 /// One entry of a popup menu.
@@ -132,11 +171,24 @@ pub(crate) struct MenuEntry {
     pub label: SharedString,
     pub checked: bool,
     pub action: MenuAction,
+    /// A shortcut shown on the right.
+    pub hint: Option<SharedString>,
+    /// Draws a line instead of an item.
+    pub separator: bool,
 }
 
 impl MenuEntry {
     pub(crate) fn new(label: impl Into<SharedString>, checked: bool, action: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static) -> Self {
-        Self { label: label.into(), checked, action: Rc::new(action) }
+        Self { label: label.into(), checked, action: Rc::new(action), hint: None, separator: false }
+    }
+
+    pub(crate) fn separator() -> Self {
+        Self { separator: true, ..Self::new("", false, |_, _, _| {}) }
+    }
+
+    pub(crate) fn hint(mut self, hint: impl Into<SharedString>) -> Self {
+        self.hint = Some(hint.into());
+        self
     }
 }
 
@@ -153,6 +205,7 @@ pub(crate) enum Dialog {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum PathPurpose {
     Import,
+    ImportFolder,
     Open,
     SaveAs,
     ExportTo,
@@ -164,16 +217,21 @@ pub(crate) struct Workspace {
     focus_handle: FocusHandle,
     inputs: HashMap<String, Entity<TextInput>>,
     input_handlers: HashMap<String, SubmitHandler>,
+    change_handlers: HashMap<String, SubmitHandler>,
     _subscriptions: Vec<Subscription>,
     pub menu: Option<(Point<Pixels>, Vec<MenuEntry>)>,
     pub dialog: Option<Dialog>,
     pub assets_tab: assets::Tab,
     pub sticker_filter: String,
+    pub library: crate::media_library::LibraryView,
     pub timeline: timeline::TimelineState,
     pub preview: preview::PreviewState,
     pub uniform_scale: bool,
     pub mcp_calls: async_channel::Sender<crate::mcp::ToolCall>,
     pub mcp_message: Option<(String, bool)>,
+    pub mode: EditMode,
+    /// The zoom level an animated zoom is heading for.
+    zoom_target: Option<f64>,
 }
 
 impl Workspace {
@@ -203,16 +261,20 @@ impl Workspace {
             focus_handle,
             inputs: HashMap::new(),
             input_handlers: HashMap::new(),
+            change_handlers: HashMap::new(),
             _subscriptions: subscriptions,
             menu: None,
             dialog: None,
             assets_tab: assets::Tab::Media,
             sticker_filter: String::new(),
+            library: crate::media_library::LibraryView::load(),
             timeline: timeline::TimelineState::default(),
             preview: preview::PreviewState::default(),
             uniform_scale: true,
             mcp_calls,
             mcp_message,
+            mode: EditMode::load(),
+            zoom_target: None,
         }
     }
 
@@ -228,6 +290,7 @@ impl Workspace {
         self.editor = editor;
         self.inputs.clear();
         self.input_handlers.clear();
+        self.change_handlers.clear();
         self.timeline = timeline::TimelineState::default();
         cx.notify();
     }
@@ -249,9 +312,11 @@ impl Workspace {
                 let input = cx.new(|cx| TextInput::new(cx, value.to_string(), placeholder.to_string()));
                 let key_owned = key.to_string();
                 let subscription = cx.subscribe_in(&input, window, move |this, _, event: &TextInputEvent, window, cx| {
-                    if let TextInputEvent::Submit(text) = event
-                        && let Some(handler) = this.input_handlers.get(&key_owned).cloned()
-                    {
+                    let (handlers, text) = match event {
+                        TextInputEvent::Submit(text) => (&this.input_handlers, text),
+                        TextInputEvent::Changed(text) => (&this.change_handlers, text),
+                    };
+                    if let Some(handler) = handlers.get(&key_owned).cloned() {
                         handler(this, text.clone(), window, cx);
                     }
                 });
@@ -263,6 +328,84 @@ impl Workspace {
         input.update(cx, |input, cx| input.set_text(value.to_string(), window, cx));
         self.input_handlers.insert(key.to_string(), Rc::new(on_submit));
         input
+    }
+
+    /// A text field that reports every keystroke, for search boxes.
+    pub(crate) fn live_text_field(
+        &mut self,
+        key: &str,
+        value: &str,
+        placeholder: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_change: impl Fn(&mut Workspace, String, &mut Window, &mut Context<Workspace>) + 'static,
+    ) -> Entity<TextInput> {
+        let on_change: SubmitHandler = Rc::new(on_change);
+        self.change_handlers.insert(key.to_string(), on_change.clone());
+        self.text_field(key, value, placeholder, window, cx, move |this, text, window, cx| on_change(this, text, window, cx))
+    }
+
+    pub(crate) fn set_mode(&mut self, mode: EditMode, cx: &mut Context<Self>) {
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        mode.save();
+        if !mode.advanced() {
+            // Tools that Simple hides fall back to what it shows.
+            self.timeline.tool = timeline::Tool::Selection;
+            if !assets::Tab::SIMPLE.contains(&self.assets_tab) {
+                self.assets_tab = assets::Tab::Media;
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn zoom_target(&self) -> Option<f64> {
+        self.zoom_target
+    }
+
+    /// Zooms the timeline to `target` over a few frames, keeping `anchor`
+    /// (seconds) under the same x as it was (or the left edge with `None`
+    /// and `scroll_to`).
+    pub(crate) fn animate_zoom(&mut self, target: f64, anchor: Option<(f64, f64)>, scroll_to: Option<f64>, cx: &mut Context<Self>) {
+        let target = target.clamp(crate::state::ZOOM_MIN, crate::state::ZOOM_MAX);
+        let (from_zoom, from_scroll) = {
+            let editor = self.editor.read(cx);
+            (editor.zoom, editor.scroll_x)
+        };
+        self.zoom_target = Some(target);
+        let steps = 10;
+        let frame = motion::BASE / steps;
+        cx.spawn(async move |this, cx| {
+            for step in 1..=steps {
+                cx.background_executor().timer(frame).await;
+                let t = motion::ease_out(step as f32 / steps as f32) as f64;
+                let alive = this.update(cx, |this, cx| {
+                    // A newer zoom took over.
+                    if this.zoom_target != Some(target) {
+                        return false;
+                    }
+                    let zoom = from_zoom * (target / from_zoom).powf(t);
+                    this.editor.update(cx, |editor, cx| {
+                        editor.set_zoom(zoom, cx);
+                        if let Some((seconds, x)) = anchor {
+                            editor.scroll_x = (seconds * editor.pixels_per_second() - x).max(0.0);
+                        } else if let Some(to) = scroll_to {
+                            editor.scroll_x = from_scroll + (to - from_scroll) * t;
+                        }
+                    });
+                    if step == steps {
+                        this.zoom_target = None;
+                    }
+                    true
+                });
+                if !matches!(alive, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn open_menu(&mut self, position: Point<Pixels>, entries: Vec<MenuEntry>, cx: &mut Context<Self>) {
@@ -277,6 +420,9 @@ impl Workspace {
             .iter()
             .enumerate()
             .map(|(index, entry)| {
+                if entry.separator {
+                    return div().h(px(1.)).mx(px(6.)).my(px(4.)).bg(colors.border).into_any_element();
+                }
                 let action = entry.action.clone();
                 div()
                     .id(("menu-item", index))
@@ -284,13 +430,14 @@ impl Workspace {
                     .items_center()
                     .gap(px(6.))
                     .px(px(8.))
-                    .py(px(4.))
-                    .rounded(px(4.))
+                    .h(px(26.))
+                    .rounded(px(5.))
                     .text_xs()
                     .cursor_pointer()
-                    .hover(|style| style.bg(colors.accent))
-                    .child(div().w(px(10.)).child(if entry.checked { "✓" } else { "" }))
-                    .child(entry.label.clone())
+                    .hover(|style| style.bg(colors.foreground.opacity(0.08)))
+                    .child(div().w(px(12.)).flex_none().when(entry.checked, |d| d.child(icons::icon(Icon::Check, 12.0, colors.foreground))))
+                    .child(div().flex_1().whitespace_nowrap().child(entry.label.clone()))
+                    .when_some(entry.hint.clone(), |d, hint| d.child(div().pl(px(16.)).text_color(colors.muted_foreground).child(hint)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.menu = None;
                         action(this, window, cx);
@@ -299,31 +446,29 @@ impl Workspace {
                     .into_any_element()
             })
             .collect();
+        let panel = div()
+            .id("popup-menu")
+            .occlude()
+            .min_w(px(180.))
+            .max_h(px(420.))
+            .overflow_y_scroll()
+            .p(px(4.))
+            .rounded(px(8.))
+            .bg(colors.popover)
+            .text_color(colors.popover_foreground)
+            .border_1()
+            .border_color(colors.border)
+            .shadow_lg()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.menu = None;
+                cx.notify();
+            }))
+            .children(items);
+        let key = SharedString::from(format!("menu-in-{:.0}-{:.0}", f32::from(position.x), f32::from(position.y)));
         Some(
-            deferred(
-                anchored().position(*position).snap_to_window_with_margin(px(8.)).child(
-                    div()
-                        .id("popup-menu")
-                        .occlude()
-                        .min_w(px(160.))
-                        .max_h(px(420.))
-                        .overflow_y_scroll()
-                        .p(px(4.))
-                        .rounded(px(6.))
-                        .bg(colors.popover)
-                        .text_color(colors.popover_foreground)
-                        .border_1()
-                        .border_color(colors.border)
-                        .shadow_md()
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                            this.menu = None;
-                            cx.notify();
-                        }))
-                        .children(items),
-                ),
-            )
-            .with_priority(2)
-            .into_any_element(),
+            deferred(anchored().position(*position).snap_to_window_with_margin(px(8.)).child(motion::rise_in(panel, key, -4.0, motion::FAST)))
+                .with_priority(2)
+                .into_any_element(),
         )
     }
 
@@ -336,6 +481,7 @@ impl Workspace {
     pub(crate) fn ask_for_paths(&mut self, purpose: PathPurpose, cx: &mut Context<Self>) {
         let title: SharedString = match purpose {
             PathPurpose::Import => "Import media".into(),
+            PathPurpose::ImportFolder => "Import a folder of media".into(),
             PathPurpose::Open => "Open project".into(),
             PathPurpose::SaveAs => "Save project as".into(),
             PathPurpose::ExportTo => "Export to".into(),
@@ -363,9 +509,10 @@ impl Workspace {
             } else {
                 let receiver = cx.update(|cx| {
                     cx.prompt_for_paths(gpui::PathPromptOptions {
-                        files: true,
-                        directories: false,
-                        multiple: purpose == PathPurpose::Import,
+                        files: purpose != PathPurpose::ImportFolder,
+                        // macOS pickers can return files and folders together.
+                        directories: purpose == PathPurpose::ImportFolder || (purpose == PathPurpose::Import && cfg!(target_os = "macos")),
+                        multiple: matches!(purpose, PathPurpose::Import | PathPurpose::ImportFolder),
                         prompt: None,
                     })
                 });
@@ -392,7 +539,7 @@ impl Workspace {
     pub(crate) fn paths_chosen(&mut self, purpose: PathPurpose, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let Some(first) = paths.first().cloned() else { return };
         match purpose {
-            PathPurpose::Import => self.editor.update(cx, |editor, cx| editor.import_paths(paths, cx)),
+            PathPurpose::Import | PathPurpose::ImportFolder => self.editor.update(cx, |editor, cx| editor.import_paths(paths, cx)),
             PathPurpose::Subtitles => self.editor.update(cx, |editor, cx| editor.import_subtitles(&first, cx)),
             PathPurpose::Open => self.open_project(first, cx),
             PathPurpose::SaveAs => self.editor.update(cx, |editor, cx| editor.save_as(first, cx)),
@@ -469,6 +616,44 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The latest status message, floating above the timeline. It rises
+    /// in, waits, then fades out (the editor clears it).
+    fn render_toast(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let editor = self.editor.read(cx);
+        let (message, error) = editor.status.clone()?;
+        let (seq, leaving) = (editor.status_seq, editor.status_leaving);
+        let colors = window.theme().colors;
+        let bubble = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .max_w(px(560.))
+            .px(px(12.))
+            .py(px(7.))
+            .rounded(px(8.))
+            .bg(colors.popover)
+            .border_1()
+            .border_color(if error { colors.destructive.opacity(0.5) } else { colors.border })
+            .shadow_lg()
+            .text_xs()
+            .text_color(colors.popover_foreground)
+            .child(div().size(px(6.)).flex_none().rounded_full().bg(if error { colors.destructive } else { colors.chart_2 }))
+            .child(message);
+        let bubble = if leaving {
+            gpui::AnimationExt::with_animation(bubble, SharedString::from(format!("toast-out-{seq}")), gpui::Animation::new(crate::state::STATUS_FADE).with_easing(motion::ease_out), |b, t| {
+                b.relative().top(px(6.0 * t)).opacity(1.0 - t)
+            })
+            .into_any_element()
+        } else {
+            motion::rise_in(bubble, SharedString::from(format!("toast-in-{seq}")), 10.0, motion::BASE).into_any_element()
+        };
+        Some(
+            deferred(div().absolute().left_0().right_0().bottom(px(20.)).flex().justify_center().child(bubble))
+                .with_priority(0)
+                .into_any_element(),
+        )
+    }
+
     fn with_editor(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Editor, &mut Context<Editor>)) {
         self.editor.update(cx, f);
     }
@@ -495,7 +680,7 @@ impl Render for Workspace {
         let timeline = timeline::render(self, window, cx);
         let menu = self.render_menu(window, cx);
         let dialog = dialogs::render(self, window, cx);
-        let status = self.editor.read(cx).status.clone();
+        let toast = self.render_toast(window, cx);
 
         div()
             .id("workspace")
@@ -557,6 +742,15 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ToggleMutedSelected, _, cx| this.with_editor(cx, |e, cx| e.toggle_selected_muted(cx))))
             .on_action(cx.listener(|this, _: &ToggleHiddenSelected, _, cx| this.with_editor(cx, |e, cx| e.toggle_selected_hidden(cx))))
             .on_action(cx.listener(|this, _: &ToggleSourceAudio, _, cx| this.with_editor(cx, |e, cx| e.toggle_source_audio(cx))))
+            .on_action(cx.listener(|this, _: &SelectionTool, _, cx| {
+                this.timeline.tool = timeline::Tool::Selection;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &RazorTool, _, cx| {
+                this.timeline.tool = timeline::Tool::Razor;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleLink, _, cx| this.with_editor(cx, |e, cx| e.toggle_link(cx))))
             .on_action(cx.listener(|this, _: &Save, _, cx| {
                 this.with_editor(cx, |e, cx| {
                     e.save(cx);
@@ -572,8 +766,8 @@ impl Render for Workspace {
                 this.dialog = Some(Dialog::Export);
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.with_editor(cx, |e, cx| e.set_zoom(e.zoom * 1.25, cx))))
-            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.with_editor(cx, |e, cx| e.set_zoom(e.zoom / 1.25, cx))))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| timeline::zoom_by(this, 1.25, cx)))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| timeline::zoom_by(this, 1.0 / 1.25, cx)))
             .on_action(cx.listener(|this, _: &Quit, _, cx| {
                 this.with_editor(cx, |e, cx| {
                     if e.dirty {
@@ -596,34 +790,20 @@ impl Render for Workspace {
                 this.with_editor(cx, |e, cx| e.import_paths(paths, cx));
             }))
             .child(header)
+            // Panels are rounded cards on the window background.
             .child(
                 div()
                     .flex()
+                    .flex_col()
                     .flex_1()
                     .min_h(px(0.))
-                    .border_b_1()
-                    .border_color(colors.border)
-                    .child(assets)
-                    .child(preview)
-                    .child(inspector),
+                    .gap(px(6.))
+                    .px(px(6.))
+                    .pb(px(6.))
+                    .child(div().flex().flex_1().min_h(px(0.)).gap(px(6.)).child(assets).child(preview).child(inspector))
+                    .child(timeline),
             )
-            .child(timeline)
-            .when_some(status, |this, (message, error)| {
-                this.child(
-                    div()
-                        .id("status-bar")
-                        .h(px(22.))
-                        .px(px(10.))
-                        .flex()
-                        .items_center()
-                        .text_xs()
-                        .bg(colors.card)
-                        .border_t_1()
-                        .border_color(colors.border)
-                        .text_color(if error { colors.destructive } else { colors.muted_foreground })
-                        .child(message),
-                )
-            })
+            .children(toast)
             .children(menu)
             .children(dialog)
     }

@@ -22,6 +22,8 @@ use crate::preview_worker::{PreviewFrame, PreviewRequest, PreviewWorker};
 use crate::storage;
 
 pub(crate) const BASE_PIXELS_PER_SECOND: f64 = 50.0;
+/// How long a status message takes to fade out.
+pub(crate) const STATUS_FADE: std::time::Duration = std::time::Duration::from_millis(220);
 pub(crate) const ZOOM_MIN: f64 = 0.1;
 pub(crate) const ZOOM_MAX: f64 = 100.0;
 pub(crate) const DEFAULT_ELEMENT_SECONDS: f64 = 5.0;
@@ -61,11 +63,22 @@ pub(crate) struct Editor {
     pub scroll_x: f64,
     pub snapping: bool,
     pub ripple: bool,
+    /// Premiere's Linked Selection: clicking a clip selects what's linked
+    /// to it (its sound or picture), and edits apply to the whole group.
+    pub linked_selection: bool,
     pub clipboard: Vec<ClipboardItem>,
     pub thumbnails: HashMap<String, Arc<RenderImage>>,
     pub waveforms: HashMap<String, Arc<Vec<f32>>>,
+    /// Files still being probed, and the size of the running import.
     pub importing: usize,
+    pub import_total: usize,
+    /// Media file sizes in bytes, for sorting and display.
+    pub file_sizes: HashMap<String, u64>,
     pub status: Option<(String, bool)>,
+    /// Counts status messages so each one animates in on its own.
+    pub status_seq: u64,
+    /// The current status message is fading out.
+    pub status_leaving: bool,
     pub audio: AudioSources,
     pub playback: Playback,
     pub export_settings: ExportSettings,
@@ -84,6 +97,40 @@ pub(crate) struct Editor {
     play_task: Option<Task<()>>,
 }
 
+fn plural(count: usize, noun: &str) -> String {
+    if count == 1 { format!("1 {noun}") } else { format!("{count} {noun}s") }
+}
+
+/// Starts probing every path on the background executor at once.
+pub(crate) fn spawn_probes(executor: &gpui::BackgroundExecutor, paths: &[PathBuf]) -> Vec<Task<Result<media::MediaInfo, String>>> {
+    paths
+        .iter()
+        .map(|path| {
+            let path = path.clone();
+            executor.spawn(async move { media::probe(&path).map_err(|error| error.to_string()) })
+        })
+        .collect()
+}
+
+fn asset_from_probe(path: PathBuf, info: media::MediaInfo) -> MediaAsset {
+    MediaAsset {
+        id: new_id(),
+        name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Media".into()),
+        media_type: match info.kind {
+            media::MediaKind::Video => MediaType::Video,
+            media::MediaKind::Audio => MediaType::Audio,
+            media::MediaKind::Image => MediaType::Image,
+        },
+        path: path.canonicalize().unwrap_or(path).to_string_lossy().into_owned(),
+        width: info.width,
+        height: info.height,
+        duration: info.duration.map(secs),
+        fps: info.fps,
+        has_audio: info.has_audio,
+        animated: info.animated,
+    }
+}
+
 fn frame_to_image(frame: media::Frame) -> Arc<RenderImage> {
     let buffer = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra).expect("frame size");
     // GPUI images are BGRA, which the frame already is.
@@ -91,7 +138,11 @@ fn frame_to_image(frame: media::Frame) -> Arc<RenderImage> {
 }
 
 impl Editor {
-    pub(crate) fn new(project: Project, project_path: PathBuf, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(mut project: Project, project_path: PathBuf, cx: &mut Context<Self>) -> Self {
+        // Projects from the web editor or older builds get V1–V3 / A1–A3.
+        for scene in &mut project.scenes {
+            scene.tracks.ensure_default_tracks();
+        }
         let snapshot = Arc::new(project.clone());
         let audio = AudioSources::new();
         let playback = Playback::new(snapshot.clone(), audio.clone());
@@ -109,11 +160,16 @@ impl Editor {
             scroll_x: 0.0,
             snapping: true,
             ripple: false,
+            linked_selection: true,
             clipboard: Vec::new(),
             thumbnails: HashMap::new(),
             waveforms: HashMap::new(),
             importing: 0,
+            import_total: 0,
+            file_sizes: HashMap::new(),
             status: None,
+            status_seq: 0,
+            status_leaving: false,
             audio,
             playback,
             export_settings: ExportSettings::default(),
@@ -266,8 +322,36 @@ impl Editor {
         } else {
             log::info!("{message}");
         }
+        // Errors stay up longer than confirmations.
+        let shown = std::time::Duration::from_millis(if error { 6000 } else { 2800 });
         self.status = Some((message, error));
+        self.status_seq += 1;
+        self.status_leaving = false;
+        let seq = self.status_seq;
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(shown).await;
+            let still_shown = this.update(cx, |this, cx| {
+                let current = this.status_seq == seq;
+                if current {
+                    this.status_leaving = true;
+                    cx.notify();
+                }
+                current
+            });
+            if !matches!(still_shown, Ok(true)) {
+                return;
+            }
+            cx.background_executor().timer(STATUS_FADE).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.status_seq == seq {
+                    this.status = None;
+                    this.status_leaving = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     // ---------------------------------------------------------------------
@@ -403,18 +487,30 @@ impl Editor {
         self.selection.iter().any(|r| r.element_id == element_id)
     }
 
-    pub(crate) fn select(&mut self, r: ElementRef, additive: bool, cx: &mut Context<Self>) {
+    /// `refs` plus their linked partners while Linked Selection is on.
+    pub(crate) fn with_linked(&self, refs: &[ElementRef]) -> Vec<ElementRef> {
+        if self.linked_selection { timeline::with_linked(self.tracks(), refs) } else { refs.to_vec() }
+    }
+
+    /// Clicks a clip. Its linked partners come along unless `single` (Alt
+    /// in Premiere) or Linked Selection is off.
+    pub(crate) fn select_clip(&mut self, r: ElementRef, additive: bool, single: bool, cx: &mut Context<Self>) {
+        let group = if single { vec![r.clone()] } else { self.with_linked(std::slice::from_ref(&r)) };
         if additive {
-            if let Some(index) = self.selection.iter().position(|s| s.element_id == r.element_id) {
-                self.selection.remove(index);
+            if self.is_selected(&r.element_id) {
+                self.selection.retain(|s| !group.contains(s));
             } else {
-                self.selection.push(r);
+                self.selection.extend(group.into_iter().filter(|g| !self.selection.contains(g)).collect::<Vec<_>>());
             }
         } else if !self.is_selected(&r.element_id) {
-            self.selection = vec![r];
+            self.selection = group;
         }
         self.selected_keyframe = None;
         cx.notify();
+    }
+
+    pub(crate) fn select(&mut self, r: ElementRef, additive: bool, cx: &mut Context<Self>) {
+        self.select_clip(r, additive, false, cx);
     }
 
     pub(crate) fn select_only(&mut self, refs: Vec<ElementRef>, cx: &mut Context<Self>) {
@@ -423,7 +519,7 @@ impl Editor {
     }
 
     pub(crate) fn select_all(&mut self, cx: &mut Context<Self>) {
-        self.selection = self.tracks().all_elements().map(|(t, e)| ElementRef::new(&t.id, &e.id)).collect();
+        self.selection = self.tracks().all_elements().filter(|(t, _)| !t.is_locked()).map(|(t, e)| ElementRef::new(&t.id, &e.id)).collect();
         cx.notify();
     }
 
@@ -609,6 +705,74 @@ impl Editor {
         });
     }
 
+    pub(crate) fn toggle_track_locked(&mut self, track_id: &str, cx: &mut Context<Self>) {
+        let id = track_id.to_string();
+        let mut locked = false;
+        self.edit("Toggle track lock", cx, |project| {
+            let Some(track) = project.tracks_mut().track_mut(&id) else { return false };
+            locked = !track.is_locked();
+            track.locked = locked.then_some(true);
+            true
+        });
+        if locked {
+            self.selection.retain(|r| r.track_id != id);
+        }
+    }
+
+    pub(crate) fn toggle_track_solo(&mut self, track_id: &str, cx: &mut Context<Self>) {
+        let id = track_id.to_string();
+        self.edit("Toggle track solo", cx, |project| {
+            let Some(track) = project.tracks_mut().track_mut(&id) else { return false };
+            track.solo = (!track.is_solo()).then_some(true);
+            true
+        });
+    }
+
+    /// Adds an empty track at an ordered index.
+    pub(crate) fn add_track(&mut self, audio: bool, index: usize, cx: &mut Context<Self>) {
+        self.edit(if audio { "Add audio track" } else { "Add video track" }, cx, |project| {
+            timeline::add_track(project.tracks_mut(), audio, index);
+            true
+        });
+    }
+
+    /// Deletes a track and its clips.
+    pub(crate) fn delete_track(&mut self, track_id: &str, cx: &mut Context<Self>) {
+        let id = track_id.to_string();
+        let label = self.tracks().label(&id).unwrap_or_default();
+        if !self.edit("Delete track", cx, |project| timeline::delete_track(project.tracks_mut(), &id)) {
+            self.set_status(format!("{label} can't be deleted: V1 stays, and there must be at least one audio track"), true, cx);
+            return;
+        }
+        self.selection.retain(|r| r.track_id != id);
+    }
+
+    /// Razor: cuts a clip (and what's linked to it) at `time`.
+    pub(crate) fn razor(&mut self, r: &ElementRef, time: MediaTime, cx: &mut Context<Self>) {
+        let time = time.round_to_frame(self.fps()).unwrap_or(time);
+        let targets = self.with_linked(std::slice::from_ref(r));
+        let mut right = Vec::new();
+        self.edit("Razor", cx, |project| {
+            right = timeline::split_elements(project.tracks_mut(), &targets, time, RetainSide::Both);
+            !right.is_empty()
+        });
+    }
+
+    /// Links the selected clips, or unlinks them if any are linked (Ctrl+L).
+    pub(crate) fn toggle_link(&mut self, cx: &mut Context<Self>) {
+        let refs = self.selection.clone();
+        let any_linked = refs.iter().any(|r| self.tracks().element(&r.track_id, &r.element_id).is_some_and(|e| e.link_id.is_some()));
+        if any_linked {
+            if self.edit("Unlink", cx, |project| timeline::unlink_elements(project.tracks_mut(), &refs)) {
+                self.set_status("Unlinked", false, cx);
+            }
+        } else if refs.len() < 2 {
+            self.set_status("Select two or more clips to link", true, cx);
+        } else if self.edit("Link", cx, |project| timeline::link_elements(project.tracks_mut(), &refs)) {
+            self.set_status(format!("Linked {} clips", refs.len()), false, cx);
+        }
+    }
+
     pub(crate) fn undo(&mut self, cx: &mut Context<Self>) {
         if let Some(label) = self.history.undo(&mut self.project) {
             self.changed(cx);
@@ -640,7 +804,10 @@ impl Editor {
     pub(crate) fn trim(&mut self, r: &ElementRef, edge: Edge, to: MediaTime, cx: &mut Context<Self>) {
         let fps = self.fps();
         let ripple = self.ripple;
-        self.edit("Trim", cx, |project| timeline::trim_element(project.tracks_mut(), r, edge, to, fps, ripple));
+        let linked = self.linked_selection;
+        self.edit("Trim", cx, |project| {
+            if linked { timeline::trim_linked(project.tracks_mut(), r, edge, to, fps, ripple) } else { timeline::trim_element(project.tracks_mut(), r, edge, to, fps, ripple) }
+        });
     }
 
     pub(crate) fn set_zoom(&mut self, zoom: f64, cx: &mut Context<Self>) {
@@ -696,31 +863,77 @@ impl Editor {
         element
     }
 
-    /// Adds media at the playhead: video and images on the main track when
-    /// there's room, otherwise the first free track.
+    /// Adds media at the playhead: footage on the lowest free video track
+    /// from V1, sound on the first free audio track from A1.
     pub(crate) fn add_media_to_timeline(&mut self, media_id: &str, cx: &mut Context<Self>) {
-        let Some(asset) = self.project.media(media_id).cloned() else { return };
-        let element = self.element_for_media(&asset, self.playhead);
-        let main = self.tracks().main.id.clone();
-        let fits_main = asset.media_type != MediaType::Audio
-            && timeline::is_span_free(&self.tracks().main, element.start_time, element.duration, &BTreeSet::new());
-        let placement = if fits_main { Placement::Track(main) } else { Placement::FirstAvailable };
-        self.add_element("Add media", element, placement, cx);
+        let start = self.playhead;
+        if let Err(error) = self.place_media(media_id, start, None, cx) {
+            self.set_status(error, true, cx);
+        }
     }
 
     /// Drops media at a timeline position (drag from the library).
     pub(crate) fn drop_media(&mut self, media_id: &str, start: MediaTime, track_index: Option<usize>, cx: &mut Context<Self>) {
-        let Some(asset) = self.project.media(media_id).cloned() else { return };
+        if let Err(error) = self.place_media(media_id, start, track_index, cx) {
+            self.set_status(error, true, cx);
+        }
+    }
+
+    /// Puts media on the timeline at `start`, on the track at ordered
+    /// `track_index` when given. A video with sound becomes a linked pair:
+    /// the picture on a video track and the sound on an audio track (the
+    /// dropped-on one if it's an audio track). If the chosen track is
+    /// occupied, a new track is made there. Returns the new clips.
+    pub(crate) fn place_media(&mut self, media_id: &str, start: MediaTime, track_index: Option<usize>, cx: &mut Context<Self>) -> Result<Vec<ElementRef>, String> {
+        let asset = self.project.media(media_id).cloned().ok_or("no media with that id")?;
         let element = self.element_for_media(&asset, start.max(MediaTime::ZERO));
-        let track_type = TrackType::for_element(element.element_type());
-        let placement = match track_index.and_then(|i| self.tracks().track_at(i)) {
-            Some(track) if track.track_type == track_type && timeline::is_span_free(track, element.start_time, element.duration, &BTreeSet::new()) => {
+        let element_type = element.element_type();
+        let none = BTreeSet::new();
+        let target = track_index.and_then(|i| self.tracks().track_at(i).map(|t| (i, t.clone())));
+        let placement_for = |element: &Element| match &target {
+            Some((_, track)) if !track.is_locked() && track.accepts(element.element_type()) && timeline::is_span_free(track, element.start_time, element.duration, &none) => {
                 Placement::Track(track.id.clone())
             }
-            Some(_) => Placement::NewTrackAt(track_index.unwrap_or(0)),
-            None => Placement::FirstAvailable,
+            Some((index, track)) if track.accepts(element.element_type()) => Placement::NewTrackAt(*index),
+            _ => Placement::FirstAvailable,
         };
-        self.add_element("Add media", element, placement, cx);
+        let linked_audio = (asset.media_type == MediaType::Video && asset.has_audio).then(|| timeline::audio_for_video(&element)).flatten();
+        let mut created = Vec::new();
+        match linked_audio {
+            Some(audio) => {
+                let video_placement = placement_for(&element);
+                let audio_track = match (&target, placement_for(&audio)) {
+                    (Some((_, track)), Placement::Track(id)) if track.is_audio() => Some(id),
+                    _ => None,
+                };
+                self.edit("Add media", cx, |project| {
+                    match timeline::insert_linked_pair(project.tracks_mut(), element, audio, video_placement, audio_track) {
+                        Some((v, a)) => {
+                            created = vec![v, a];
+                            true
+                        }
+                        None => false,
+                    }
+                });
+            }
+            None => {
+                let placement = placement_for(&element);
+                let id = element.id.clone();
+                self.edit("Add media", cx, |project| match timeline::insert_element(project.tracks_mut(), element, placement) {
+                    Some(track) => {
+                        created = vec![ElementRef::new(track, id)];
+                        true
+                    }
+                    None => false,
+                });
+            }
+        }
+        if created.is_empty() {
+            return Err(format!("couldn't place {} there ({} track locked or occupied)", asset.name, if element_type == ElementType::Audio { "audio" } else { "video" }));
+        }
+        self.selection = created.clone();
+        cx.notify();
+        Ok(created)
     }
 
     pub(crate) fn add_text(&mut self, cx: &mut Context<Self>) {
@@ -794,66 +1007,77 @@ impl Editor {
     // Media library
     // ---------------------------------------------------------------------
 
+    /// Imports files and folders: folders are walked for media, subtitle
+    /// files become captions, and media already in the library is skipped.
+    /// Files are probed in parallel and added as one undo step.
     pub(crate) fn import_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let mut media = Vec::new();
-        for path in paths {
-            let extension = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-            if matches!(extension.as_str(), "srt" | "ass" | "ssa") {
-                self.import_subtitles(&path, cx);
-            } else if extension != storage::EXTENSION {
-                media.push(path);
-            }
+        let plan = crate::media_library::plan_import(paths, &self.project.media, storage::EXTENSION);
+        for path in &plan.subtitles {
+            self.import_subtitles(path, cx);
         }
-        if media.is_empty() {
+        let skipped = plan.already_imported.len();
+        if plan.media.is_empty() {
+            if skipped > 0 {
+                self.set_status(format!("Already in the library: {}", plural(skipped, "file")), false, cx);
+            } else if plan.subtitles.is_empty() {
+                self.set_status("No media found to import", true, cx);
+            }
             return;
         }
-        self.importing += media.len();
+        self.importing += plan.media.len();
+        self.import_total += plan.media.len();
         cx.notify();
-        // Probe off the UI thread, adding assets in the order given.
+        let probes = spawn_probes(cx.background_executor(), &plan.media);
         let task = cx.spawn(async move |this, cx| {
-            for path in media {
-                let probe_path = path.clone();
-                let result = cx.background_executor().spawn(async move { media::probe(&probe_path) }).await;
+            let mut imported = Vec::new();
+            let mut failed = Vec::new();
+            for (path, probe) in plan.media.into_iter().zip(probes) {
+                match probe.await {
+                    Ok(info) => imported.push((path, info)),
+                    Err(error) => failed.push(format!("{}: {error}", path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned()))),
+                }
                 let _ = this.update(cx, |editor, cx| {
                     editor.importing -= 1;
-                    match result {
-                        Ok(info) => {
-                            editor.add_asset(path.clone(), info, cx);
-                        }
-                        Err(error) => editor.set_status(format!("Couldn't import {}: {error}", path.display()), true, cx),
-                    }
+                    cx.notify();
                 });
             }
+            let _ = this.update(cx, |editor, cx| {
+                if editor.importing == 0 {
+                    editor.import_total = 0;
+                }
+                let count = imported.len();
+                let only_name = (count == 1).then(|| imported[0].0.file_name().map(|n| n.to_string_lossy().into_owned())).flatten();
+                editor.add_assets(imported, cx);
+                let mut message = match only_name {
+                    Some(name) => format!("Imported {name}"),
+                    None => format!("Imported {}", plural(count, "file")),
+                };
+                if skipped > 0 {
+                    message.push_str(&format!(", skipped {skipped} already in the library"));
+                }
+                if !failed.is_empty() {
+                    message = format!("{message}; couldn't import {}", failed.join(", "));
+                }
+                editor.set_status(message, !failed.is_empty(), cx);
+            });
         });
         self._tasks.push(task);
     }
 
-    pub(crate) fn add_asset(&mut self, path: PathBuf, info: media::MediaInfo, cx: &mut Context<Self>) -> String {
-        let asset = MediaAsset {
-            id: new_id(),
-            name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Media".into()),
-            media_type: match info.kind {
-                media::MediaKind::Video => MediaType::Video,
-                media::MediaKind::Audio => MediaType::Audio,
-                media::MediaKind::Image => MediaType::Image,
-            },
-            path: path.canonicalize().unwrap_or(path).to_string_lossy().into_owned(),
-            width: info.width,
-            height: info.height,
-            duration: info.duration.map(secs),
-            fps: info.fps,
-            has_audio: info.has_audio,
-            animated: info.animated,
-        };
-        let name = asset.name.clone();
-        let id = asset.id.clone();
-        self.edit("Import media", cx, |project| {
-            project.media.push(asset);
+    /// Adds probed media as one undo step and returns the new ids in order.
+    pub(crate) fn add_assets(&mut self, probed: Vec<(PathBuf, media::MediaInfo)>, cx: &mut Context<Self>) -> Vec<String> {
+        if probed.is_empty() {
+            return Vec::new();
+        }
+        let assets: Vec<MediaAsset> = probed.into_iter().map(|(path, info)| asset_from_probe(path, info)).collect();
+        let ids = assets.iter().map(|asset| asset.id.clone()).collect();
+        let label = if assets.len() == 1 { "Import media".to_string() } else { format!("Import {} files", assets.len()) };
+        self.edit(&label, cx, |project| {
+            project.media.extend(assets);
             true
         });
-        self.set_status(format!("Imported {name}"), false, cx);
         self.load_media_derivatives(cx);
-        id
+        ids
     }
 
     pub(crate) fn remove_media(&mut self, media_id: &str, cx: &mut Context<Self>) {
@@ -871,6 +1095,26 @@ impl Editor {
     /// Thumbnails, waveforms and decoded audio for media that lacks them.
     pub(crate) fn load_media_derivatives(&mut self, cx: &mut Context<Self>) {
         let dir = self.project_dir();
+        let without_size: Vec<(String, PathBuf)> = self
+            .project
+            .media
+            .iter()
+            .filter(|asset| !self.file_sizes.contains_key(&asset.id))
+            .map(|asset| (asset.id.clone(), engine::sources::resolve_media_path(asset, dir.as_deref())))
+            .collect();
+        if !without_size.is_empty() {
+            let task = cx.spawn(async move |this, cx| {
+                let sizes = cx
+                    .background_executor()
+                    .spawn(async move { without_size.into_iter().filter_map(|(id, path)| std::fs::metadata(path).ok().map(|m| (id, m.len()))).collect::<Vec<_>>() })
+                    .await;
+                let _ = this.update(cx, |editor, cx| {
+                    editor.file_sizes.extend(sizes);
+                    cx.notify();
+                });
+            });
+            self._tasks.push(task);
+        }
         let missing: Vec<MediaAsset> = self.project.media.iter().filter(|asset| !self.thumbnails.contains_key(&asset.id)).cloned().collect();
         for asset in missing {
             let dir = dir.clone();

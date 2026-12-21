@@ -56,9 +56,12 @@ fn summary(editor: &Editor) -> Value {
                 "id": track.id,
                 "type": track.track_type,
                 "name": track.name,
+                "label": project.tracks().label(&track.id),
                 "main": project.tracks().is_main(&track.id),
                 "muted": track.is_muted(),
                 "hidden": track.is_hidden(),
+                "locked": track.is_locked(),
+                "solo": track.is_solo(),
                 "elements": track.elements.iter().map(|e| {
                     let mut value = json!({
                         "id": e.id,
@@ -72,6 +75,7 @@ fn summary(editor: &Editor) -> Value {
                         "hidden": e.is_hidden(),
                     });
                     if let Some(media) = e.media_id() { value["mediaId"] = json!(media); }
+                    if let Some(link) = &e.link_id { value["linkId"] = json!(link); }
                     if let Some(visual) = e.visual() {
                         value["transform"] = json!({"x": visual.transform.position.x, "y": visual.transform.position.y, "scaleX": visual.transform.scale_x, "scaleY": visual.transform.scale_y, "rotation": visual.transform.rotate});
                         value["opacity"] = json!(visual.opacity);
@@ -124,18 +128,12 @@ fn run(editor: &mut Editor, name: &str, args: &Value, cx: &mut Context<Editor>) 
             let media_id = require_str(args, "media_id")?;
             let asset = editor.project.media(media_id).cloned().ok_or("no media with that id")?;
             let start = arg_f64(args, "start").map(secs).unwrap_or(editor.playhead);
-            let element = editor.element_for_media(&asset, start);
-            let track_type = TrackType::for_element(element.element_type());
-            let placement = match args.get("track_index").and_then(Value::as_u64).and_then(|i| editor.tracks().track_at(i as usize)) {
-                Some(track) if track.track_type == track_type => Placement::Track(track.id.clone()),
-                Some(_) => Placement::NewTrackAt(args["track_index"].as_u64().unwrap_or(0) as usize),
-                None if asset.media_type != MediaType::Audio && timeline::is_span_free(&editor.tracks().main, element.start_time, element.duration, &Default::default()) => {
-                    Placement::Track(editor.tracks().main.id.clone())
-                }
-                None => Placement::FirstAvailable,
-            };
-            let r = editor.add_element("Add media", element, placement, cx).ok_or("that track can't take it there (overlap or wrong track type)")?;
-            Ok(json_text(json!({"element_id": r.element_id, "track_id": r.track_id})))
+            let created = editor.place_media(&asset.id, start, args.get("track_index").and_then(Value::as_u64).map(|i| i as usize), cx)?;
+            let clips: Vec<Value> = created
+                .iter()
+                .map(|r| json!({"element_id": r.element_id, "track_id": r.track_id, "track": editor.tracks().label(&r.track_id)}))
+                .collect();
+            Ok(json_text(json!({"element_id": created[0].element_id, "track_id": created[0].track_id, "clips": clips})))
         }
         "add_text" => {
             let mut data = TextData { content: require_str(args, "content")?.to_string(), ..TextData::default() };
@@ -237,6 +235,7 @@ fn run(editor: &mut Editor, name: &str, args: &Value, cx: &mut Context<Editor>) 
                 Some(ids) => ids.iter().filter_map(Value::as_str).filter_map(|id| find(editor, id).ok()).collect(),
                 None => timeline::elements_at_time(editor.tracks(), time),
             };
+            let refs = editor.with_linked(&refs);
             let mut right = Vec::new();
             editor.edit("Split", cx, |project| {
                 right = timeline::split_elements(project.tracks_mut(), &refs, time, RetainSide::Both);
@@ -247,6 +246,7 @@ fn run(editor: &mut Editor, name: &str, args: &Value, cx: &mut Context<Editor>) 
         "delete_elements" => {
             let ids = args.get("element_ids").and_then(Value::as_array).ok_or("missing \"element_ids\"")?;
             let refs: Vec<ElementRef> = ids.iter().filter_map(Value::as_str).filter_map(|id| find(editor, id).ok()).collect();
+            let refs = editor.with_linked(&refs);
             let ripple = editor.ripple;
             editor.edit("Delete", cx, |project| {
                 timeline::delete_elements(project.tracks_mut(), &refs, ripple);
@@ -328,24 +328,28 @@ fn import(this: &mut Workspace, args: &Value, reply: Reply, cx: &mut Context<Wor
         return;
     }
     let editor = this.editor.clone();
+    let plan = crate::media_library::plan_import(paths, &editor.read(cx).project.media, crate::storage::EXTENSION);
+    let probes = crate::state::spawn_probes(cx.background_executor(), &plan.media);
     cx.spawn(async move |_, cx| {
         let mut out = Vec::new();
-        for path in paths {
-            let extension = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-            if matches!(extension.as_str(), "srt" | "ass" | "ssa") {
-                let _ = editor.update(cx, |editor, cx| editor.import_subtitles(&path, cx));
-                out.push(json!({"path": path, "imported": "captions"}));
-                continue;
+        for path in plan.subtitles {
+            let _ = editor.update(cx, |editor, cx| editor.import_subtitles(&path, cx));
+            out.push(json!({"path": path, "imported": "captions"}));
+        }
+        for (path, id) in plan.already_imported {
+            out.push(json!({"path": path, "media_id": id, "already_imported": true}));
+        }
+        let mut probed = Vec::new();
+        for (path, probe) in plan.media.into_iter().zip(probes) {
+            match probe.await {
+                Ok(info) => probed.push((path, info)),
+                Err(error) => out.push(json!({"path": path, "error": error})),
             }
-            let probe_path = path.clone();
-            let probed = cx.background_executor().spawn(async move { media::probe(&probe_path) }).await;
-            match probed {
-                Ok(info) => {
-                    let id = editor.update(cx, |editor, cx| editor.add_asset(path.clone(), info, cx)).ok();
-                    out.push(json!({"path": path, "media_id": id}));
-                }
-                Err(error) => out.push(json!({"path": path, "error": error.to_string()})),
-            }
+        }
+        let paths: Vec<PathBuf> = probed.iter().map(|(path, _)| path.clone()).collect();
+        let ids = editor.update(cx, |editor, cx| editor.add_assets(probed, cx)).unwrap_or_default();
+        for (path, id) in paths.into_iter().zip(ids) {
+            out.push(json!({"path": path, "media_id": id}));
         }
         let _ = reply.send(Ok(json_text(json!(out))));
     })
