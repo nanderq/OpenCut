@@ -201,7 +201,26 @@ Same bench on an M1 (8 cores), 6s clips at 30fps:
 Preview renders in a tight loop got slower for 4K (12 to 16-20 ms), since the
 video engine decodes one frame at a time; that still keeps up with 60fps
 only just. The app itself, playing 4K over five cuts, went from 307% to
-11-16% CPU.
+11-16% CPU, measured with the screen locked, so without drawing the window.
+
+### Drawing only what changed
+
+The whole window was one GPUI view, so every playback frame, hover and
+animation step rebuilt every panel and every clip. The panels are now cached
+views (`apps/desktop/src/ui/panels.rs`): `notify` still redraws them all, and
+frequent changes are `EditorEvent`s that redraw only what they affect. The
+playhead is its own view over the timeline. Clips narrower than 12px draw as
+plain blocks, since GPUI's cost grows quickly with the number of shapes.
+
+Time on the UI thread, drawn offscreen in GPUI's test window (layout and
+drawing, without text shaping or the GPU), release build on an M1:
+
+| | before | after |
+| --- | --- | --- |
+| A playback frame, 1 clip | 5.6 ms | 0.7 ms |
+| A playback frame, 300 clips in view | 18.9 ms | 1.8 ms |
+
+`cargo test --release -p opencut-desktop draw_times -- --ignored --nocapture`
 
 ## Desktop changes to the shared crates
 

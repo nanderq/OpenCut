@@ -37,7 +37,7 @@ pub(crate) struct PreviewDrag {
 #[derive(Default)]
 pub(crate) struct PreviewState {
     pub drag: Option<PreviewDrag>,
-    area: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(super) area: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub grid: bool,
 }
 
@@ -247,6 +247,7 @@ pub(super) fn render(this: &mut Workspace, window: &mut Window, cx: &mut Context
         let scale = window.scale_factor();
         this.editor.update(cx, |editor, _| editor.set_preview_area(w * scale, h * scale));
     }
+    this.editor.update(cx, |editor, _| editor.preview_drawn = editor.preview_image.is_some());
     let editor = this.editor.read(cx);
     let canvas_size = editor.project.settings.canvas_size;
     let image = editor.preview_image.clone();

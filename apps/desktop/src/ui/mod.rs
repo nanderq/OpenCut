@@ -4,10 +4,13 @@
 mod assets;
 pub(crate) mod icons;
 mod dialogs;
+#[cfg(test)]
+mod draw_tests;
 mod header;
 mod inspector;
 mod mcp_tools;
 pub(crate) mod motion;
+mod panels;
 mod preview;
 mod timeline;
 pub(crate) mod widgets;
@@ -26,6 +29,7 @@ use crate::components::text_input::{self, TextInput, TextInputEvent};
 use crate::state::Editor;
 use crate::theme::ActiveTheme;
 use icons::Icon;
+use panels::{PanelKind, Panels};
 
 actions!(
     opencut,
@@ -214,6 +218,7 @@ pub(crate) enum PathPurpose {
 
 pub(crate) struct Workspace {
     pub editor: Entity<Editor>,
+    panels: Panels,
     focus_handle: FocusHandle,
     inputs: HashMap<String, Entity<TextInput>>,
     input_handlers: HashMap<String, SubmitHandler>,
@@ -238,7 +243,9 @@ impl Workspace {
     pub(crate) fn new(editor: Entity<Editor>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle);
-        let subscriptions = vec![cx.observe(&editor, |_, _, cx| cx.notify())];
+        let subscriptions = Self::watch(&editor, cx);
+        let panels = Panels::new(cx);
+        cx.observe_self(|this, cx| this.panels.redraw_all(cx)).detach();
         // Claude Code's tool calls run here, on the UI thread.
         let (mcp_calls, receiver) = async_channel::unbounded::<crate::mcp::ToolCall>();
         cx.spawn(async move |this, cx| {
@@ -258,6 +265,7 @@ impl Workspace {
         }
         Self {
             editor,
+            panels,
             focus_handle,
             inputs: HashMap::new(),
             input_handlers: HashMap::new(),
@@ -278,6 +286,10 @@ impl Workspace {
         }
     }
 
+    fn watch(editor: &Entity<Editor>, cx: &mut Context<Self>) -> Vec<Subscription> {
+        vec![cx.observe(editor, |_, _, cx| cx.notify()), cx.subscribe(editor, panels::on_editor_event)]
+    }
+
     /// Replaces the open project.
     pub(crate) fn set_editor(&mut self, editor: Entity<Editor>, cx: &mut Context<Self>) {
         self.editor.update(cx, |old, cx| {
@@ -286,7 +298,7 @@ impl Workspace {
             }
             old.pause(cx);
         });
-        self._subscriptions = vec![cx.observe(&editor, |_, _, cx| cx.notify())];
+        self._subscriptions = Self::watch(&editor, cx);
         self.editor = editor;
         self.inputs.clear();
         self.input_handlers.clear();
@@ -673,11 +685,6 @@ impl Render for Workspace {
         for image in stale {
             let _ = window.drop_image(image);
         }
-        let header = header::render(self, window, cx);
-        let assets = assets::render(self, window, cx);
-        let preview = preview::render(self, window, cx);
-        let inspector = inspector::render(self, window, cx);
-        let timeline = timeline::render(self, window, cx);
         let menu = self.render_menu(window, cx);
         let dialog = dialogs::render(self, window, cx);
         let toast = self.render_toast(window, cx);
@@ -789,7 +796,7 @@ impl Render for Workspace {
                 let paths = paths.paths().to_vec();
                 this.with_editor(cx, |e, cx| e.import_paths(paths, cx));
             }))
-            .child(header)
+            .child(self.panels.element(PanelKind::Header))
             // Panels are rounded cards on the window background.
             .child(
                 div()
@@ -800,8 +807,8 @@ impl Render for Workspace {
                     .gap(px(6.))
                     .px(px(6.))
                     .pb(px(6.))
-                    .child(div().flex().flex_1().min_h(px(0.)).gap(px(6.)).child(assets).child(preview).child(inspector))
-                    .child(timeline),
+                    .child(div().flex().flex_1().min_h(px(0.)).gap(px(6.)).children([PanelKind::Assets, PanelKind::Preview, PanelKind::Inspector].map(|kind| self.panels.element(kind))))
+                    .child(div().relative().h(px(340.)).flex_none().children([PanelKind::Timeline, PanelKind::Playhead].map(|kind| self.panels.element(kind)))),
             )
             .children(toast)
             .children(menu)

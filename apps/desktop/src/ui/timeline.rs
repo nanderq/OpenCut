@@ -20,7 +20,9 @@ use gpui::{
 use super::assets::DraggedMedia;
 use super::icons::{self, Icon};
 use super::widgets::toggle_button;
+use super::panels::PanelKind;
 use super::{MenuEntry, Workspace};
+use crate::state::EditorEvent;
 use crate::theme::ActiveTheme;
 
 pub(crate) const LABELS_WIDTH: f32 = 150.0;
@@ -30,6 +32,10 @@ pub(crate) const TRACK_GAP: f32 = 2.0;
 const DIVIDER: f32 = 10.0;
 const TOP_PADDING: f32 = 2.0;
 const EDGE_HANDLE: f32 = 6.0;
+/// Clips narrower than this are drawn as plain blocks: there's no room to
+/// read a name, and trim handles would cover the clip. It matters zoomed out
+/// on a long edit, where GPUI's cost grows with everything drawn.
+const MIN_DETAILED_CLIP: f32 = 2.0 * EDGE_HANDLE;
 
 /// Editing tool (Premiere's Tools panel).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -103,7 +109,7 @@ pub(crate) struct TimelineState {
     pub tool: Tool,
     pub size: TrackSize,
     pub scroll_y: f32,
-    content: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(super) content: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub snap_line: Option<MediaTime>,
 }
 
@@ -366,12 +372,12 @@ fn on_scroll(this: &mut Workspace, event: &ScrollWheelEvent, window: &mut Window
         let amount = if dx != 0.0 { dx } else { dy };
         this.editor.update(cx, |editor, cx| {
             editor.scroll_x = (editor.scroll_x - amount as f64).max(0.0);
-            cx.notify();
+            cx.emit(EditorEvent::TimelineView);
         });
     } else {
         let total: f32 = rows(this, cx).last().map_or(0.0, |(top, height)| top + height + 40.0);
         this.timeline.scroll_y = (this.timeline.scroll_y - dy).clamp(0.0, (total - 120.0).max(0.0));
-        cx.notify();
+        this.panels.redraw(&[PanelKind::Timeline], cx);
     }
     cx.stop_propagation();
 }
@@ -443,13 +449,40 @@ fn format_ruler(seconds: f64) -> String {
     if seconds.fract() > 1e-6 { format!("{}:{:04.1}", whole / 60, seconds % 60.0) } else { format!("{}:{:02}", whole / 60, whole % 60) }
 }
 
+/// The playhead over the timeline's tracks. It takes no mouse input.
+pub(super) fn render_playhead(this: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) -> AnyElement {
+    let color = window.theme().colors.destructive;
+    let editor = this.editor.read(cx);
+    let x = (editor.playhead.to_seconds_f64() * editor.pixels_per_second() - editor.scroll_x) as f32;
+    let content = this.timeline.content.clone();
+    canvas(
+        |_, _, _| (),
+        move |_, _, window, _| {
+            let Some(bounds) = content.get() else { return };
+            window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                let origin = bounds.origin;
+                window.paint_quad(fill(Bounds::new(point(origin.x + px(x), origin.y), size(px(2.), bounds.size.height)), color));
+                let mut head = PathBuilder::fill();
+                head.move_to(point(origin.x + px(x - 5.), origin.y));
+                head.line_to(point(origin.x + px(x + 7.), origin.y));
+                head.line_to(point(origin.x + px(x + 1.), origin.y + px(8.)));
+                head.line_to(point(origin.x + px(x - 5.), origin.y));
+                if let Ok(path) = head.build() {
+                    window.paint_path(path, color);
+                }
+            });
+        },
+    )
+    .size_full()
+    .into_any_element()
+}
+
 pub(super) fn render(this: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) -> AnyElement {
     let colors = window.theme().colors;
     let editor = this.editor.read(cx);
     let pps = editor.pixels_per_second();
     let scroll_x = editor.scroll_x;
     let scroll_y = this.timeline.scroll_y;
-    let playhead = editor.playhead;
     let fps = editor.fps();
     let snapping = editor.snapping;
     let ripple = editor.ripple;
@@ -473,6 +506,8 @@ pub(super) fn render(this: &mut Workspace, window: &mut Window, cx: &mut Context
         Some(Drag::BoxSelect { start, current, .. }) => Some((*start, *current)),
         _ => None,
     };
+    // Until the first draw has measured the panel, assume it's wide.
+    let visible_width = this.timeline.content.get().map_or(6000.0, |b| f32::from(b.size.width));
     let content_cell = this.timeline.content.clone();
 
     // Toolbar. Simple keeps the everyday edits; Advanced adds Premiere's
@@ -682,10 +717,11 @@ pub(super) fn render(this: &mut Workspace, window: &mut Window, cx: &mut Context
         for element in &track.elements {
             let x = (element.start_time.to_seconds_f64() * pps - scroll_x) as f32;
             let w = (element.duration.to_seconds_f64() * pps).max(2.0) as f32;
-            if x + w < -50.0 || x > 6000.0 {
+            if x + w < -50.0 || x > visible_width {
                 continue;
             }
             let selected = selection.contains(&element.id);
+            let detailed = w >= MIN_DETAILED_CLIP;
             let r = ElementRef::new(&track.id, &element.id);
             let color = element_color(element, &colors);
             let mut block = div()
@@ -695,21 +731,21 @@ pub(super) fn render(this: &mut Workspace, window: &mut Window, cx: &mut Context
                 .top(px(top))
                 .w(px(w))
                 .h(px(height))
-                .rounded(px(4.))
+                .rounded(px(if detailed { 4. } else { 1. }))
                 .overflow_hidden()
                 .bg(color.opacity(if element.is_hidden() { 0.2 } else { 0.45 }))
-                .border_1()
+                .when(detailed, |d| d.border_1())
                 .border_color(if selected { colors.ring } else { color.opacity(0.8) })
                 .when(selected, |d| d.border_2())
                 .when(locked, |d| d.opacity(0.5))
                 .when(!locked && tool == Tool::Selection, |d| d.cursor_grab())
                 .when(!locked && tool == Tool::Razor, |d| d.cursor_crosshair());
             // Thumbnail for video and images.
-            if let Some(thumb) = element.media_id().and_then(|id| thumbnails.get(id)).filter(|_| !audio && element.visual().is_some()) {
+            if let Some(thumb) = element.media_id().and_then(|id| thumbnails.get(id)).filter(|_| detailed && !audio && element.visual().is_some()) {
                 block = block.child(img(thumb.clone()).absolute().left_0().top_0().h_full().w(px((height * 16.0 / 9.0).min(w))).object_fit(ObjectFit::Cover).opacity(0.8));
             }
             // Waveform for sound.
-            let peaks = element.media_id().filter(|_| element.has_audio() && audio).and_then(|id| waveforms.get(id).cloned());
+            let peaks = element.media_id().filter(|_| detailed && element.has_audio() && audio).and_then(|id| waveforms.get(id).cloned());
             if let Some(peaks) = peaks {
                 let rate = editor::retime::rate(element.retime());
                 let trim = element.trim_start.to_seconds_f64();
@@ -747,6 +783,7 @@ pub(super) fn render(this: &mut Workspace, window: &mut Window, cx: &mut Context
                                 this.editor.update(cx, |editor, cx| {
                                     editor.selected_keyframe = Some((r, path, key));
                                     editor.seek(start + time, cx);
+                                    cx.notify();
                                 });
                                 cx.stop_propagation();
                             })),
@@ -757,17 +794,19 @@ pub(super) fn render(this: &mut Workspace, window: &mut Window, cx: &mut Context
             let speed = element.retime().map(|r| format!(" {:.2}x", r.rate)).unwrap_or_default();
             // Linked clips have underlined names, as in Premiere.
             let linked = element.link_id.is_some();
-            block = block.child(
-                div()
-                    .absolute()
-                    .left(px(4.))
-                    .top(px(2.))
-                    .text_size(px(10.))
-                    .text_color(colors.foreground)
-                    .whitespace_nowrap()
-                    .when(linked, |d| d.underline())
-                    .child(format!("{}{speed}{badge}", element.name)),
-            );
+            if detailed {
+                block = block.child(
+                    div()
+                        .absolute()
+                        .left(px(4.))
+                        .top(px(2.))
+                        .text_size(px(10.))
+                        .text_color(colors.foreground)
+                        .whitespace_nowrap()
+                        .when(linked, |d| d.underline())
+                        .child(format!("{}{speed}{badge}", element.name)),
+                );
+            }
             if !locked {
                 let (r_down, r_left, r_right, r_menu) = (r.clone(), r.clone(), r.clone(), r.clone());
                 block = block
@@ -779,7 +818,7 @@ pub(super) fn render(this: &mut Workspace, window: &mut Window, cx: &mut Context
                         element_menu(this, &r_menu, event.position, cx);
                         cx.stop_propagation();
                     }));
-                if tool == Tool::Selection {
+                if detailed && tool == Tool::Selection {
                     block = block
                         .child(
                             div()
@@ -837,10 +876,9 @@ pub(super) fn render(this: &mut Workspace, window: &mut Window, cx: &mut Context
     }
     let _ = media;
 
-    // Ruler, playhead, snap line, bookmarks and box selection, painted.
+    // Ruler, snap line, bookmarks and box selection, painted.
     let ruler_bg = colors.card;
     let tick = colors.muted_foreground;
-    let playhead_color = colors.destructive;
     let snap_color = colors.ring;
     let text_color = colors.muted_foreground;
     let bookmark_color = colors.chart_4;
@@ -878,16 +916,6 @@ pub(super) fn render(this: &mut Workspace, window: &mut Window, cx: &mut Context
                 let x = (time.to_seconds_f64() * pps - scroll_x) as f32;
                 window.paint_quad(fill(Bounds::new(point(origin.x + px(x), origin.y), size(px(1.), bounds.size.height)), snap_color));
             }
-            let x = (playhead.to_seconds_f64() * pps - scroll_x) as f32;
-            window.paint_quad(fill(Bounds::new(point(origin.x + px(x), origin.y), size(px(2.), bounds.size.height)), playhead_color));
-            let mut head = PathBuilder::fill();
-            head.move_to(point(origin.x + px(x - 5.), origin.y));
-            head.line_to(point(origin.x + px(x + 7.), origin.y));
-            head.line_to(point(origin.x + px(x + 1.), origin.y + px(8.)));
-            head.line_to(point(origin.x + px(x - 5.), origin.y));
-            if let Ok(path) = head.build() {
-                window.paint_path(path, playhead_color);
-            }
             if let Some((a, b)) = box_select {
                 let bounds = Bounds::from_corners(point(a.x.min(b.x), a.y.min(b.y)), point(a.x.max(b.x), a.y.max(b.y)));
                 window.paint_quad(fill(bounds, snap_color.opacity(0.15)));
@@ -923,8 +951,7 @@ pub(super) fn render(this: &mut Workspace, window: &mut Window, cx: &mut Context
     let _ = (fps, row_tops);
     div()
         .id("timeline-panel")
-        .h(px(340.))
-        .flex_none()
+        .size_full()
         .flex()
         .flex_col()
         .rounded(px(10.))

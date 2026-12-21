@@ -180,6 +180,7 @@ pub(super) fn render(this: &mut Workspace, window: &mut Window, cx: &mut Context
         .items_center()
         .gap(px(12.))
         .h(px(44.))
+        .w_full()
         .px(px(12.))
         .bg(colors.background)
         .child(left)

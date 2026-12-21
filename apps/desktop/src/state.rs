@@ -14,7 +14,7 @@ use editor::history::History;
 use editor::timeline::{self, ClipboardItem, Edge, ElementRef, MoveTarget, Placement, RetainSide};
 use editor::*;
 use engine::AudioSources;
-use gpui::{App, AppContext, Context, RenderImage, Task};
+use gpui::{App, AppContext, Context, EventEmitter, RenderImage, Task};
 use media::encode::{ExportFormat, Quality};
 
 use crate::playback::Playback;
@@ -85,6 +85,8 @@ pub(crate) struct Editor {
     pub export_status: ExportStatus,
     export_cancel: Arc<AtomicBool>,
     pub preview_image: Option<Arc<RenderImage>>,
+    /// Whether `preview_image` was drawn, and so is held by the GPU too.
+    pub preview_drawn: bool,
     pub stale_images: Vec<Arc<RenderImage>>,
     pub preview_error: Option<String>,
     pub preview_size: (u32, u32),
@@ -131,6 +133,20 @@ fn asset_from_probe(path: PathBuf, info: media::MediaInfo) -> MediaAsset {
     }
 }
 
+/// Changes that happen many times a second and affect only part of the
+/// window. Anything else is a plain `notify`, which redraws all of it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum EditorEvent {
+    /// Playback or scrubbing moved the playhead.
+    PlayheadMoved,
+    /// A new preview picture is ready.
+    PreviewFrame,
+    /// The timeline was scrolled or zoomed.
+    TimelineView,
+}
+
+impl EventEmitter<EditorEvent> for Editor {}
+
 fn frame_to_image(frame: media::Frame) -> Arc<RenderImage> {
     let buffer = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra).expect("frame size");
     // GPUI images are BGRA, which the frame already is.
@@ -176,6 +192,7 @@ impl Editor {
             export_status: ExportStatus::Idle,
             export_cancel: Arc::new(AtomicBool::new(false)),
             preview_image: None,
+            preview_drawn: false,
             stale_images: Vec::new(),
             preview_error: None,
             preview_size: (960, 540),
@@ -209,14 +226,18 @@ impl Editor {
                             }
                             let _ = frame.time;
                             let image = frame_to_image(frame.frame);
-                            if let Some(old) = editor.preview_image.replace(image) {
+                            // Pictures never drawn (the window is hidden) have
+                            // nothing to release and would only pile up.
+                            if let Some(old) = editor.preview_image.replace(image)
+                                && std::mem::take(&mut editor.preview_drawn)
+                            {
                                 editor.stale_images.push(old);
                             }
                             editor.preview_error = None;
                         }
                         Err(error) => editor.preview_error = Some(error),
                     }
-                    cx.notify();
+                    cx.emit(EditorEvent::PreviewFrame);
                 }) else {
                     break;
                 };
@@ -397,7 +418,7 @@ impl Editor {
         self.playhead = time;
         self.playback.seek(time);
         self.request_preview();
-        cx.notify();
+        cx.emit(EditorEvent::PlayheadMoved);
     }
 
     pub(crate) fn toggle_play(&mut self, cx: &mut Context<Self>) {
@@ -440,7 +461,7 @@ impl Editor {
                         // Show the frame at the project fps.
                         editor.playhead = position.floor_to_frame(editor.fps()).unwrap_or(position);
                         editor.request_preview();
-                        cx.notify();
+                        cx.emit(EditorEvent::PlayheadMoved);
                         true
                     })
                     .unwrap_or(false);
@@ -812,7 +833,7 @@ impl Editor {
 
     pub(crate) fn set_zoom(&mut self, zoom: f64, cx: &mut Context<Self>) {
         self.zoom = zoom.clamp(ZOOM_MIN, ZOOM_MAX);
-        cx.notify();
+        cx.emit(EditorEvent::TimelineView);
     }
 
     // ---------------------------------------------------------------------
